@@ -73,21 +73,23 @@ static void pfe_phy_restore_led_mode(struct phy_device *phydev)
 {
 	u16 leds1 = BCM54XX_SHD_LEDS1_LED1(BCM_LED_SRC_LINKSPD1) |
 		    BCM54XX_SHD_LEDS1_LED3(BCM_LED_SRC_LINKSPD2);
-	int ecr;
+	int rc;
 
-	phy_write(phydev, MII_BCM54XX_SHD,
-		  MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_LEDS1) |
-		  MII_BCM54XX_SHD_DATA(leds1));
+	rc = phy_write(phydev, MII_BCM54XX_SHD,
+		       MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_LEDS1) |
+		       MII_BCM54XX_SHD_DATA(leds1));
+	if (rc < 0)
+		phydev_warn(phydev, "failed to write PHY LEDS1 shadow: %d\n", rc);
 
-	ecr = phy_read(phydev, MII_BCM54XX_ECR);
-	if (ecr < 0)
-		phydev_warn(phydev, "failed to read PHY ECR: %d\n", ecr);
-	else
-		phy_write(phydev, MII_BCM54XX_ECR, ecr & ~MII_BCM54XX_ECR_IM);
+	rc = phy_modify(phydev, MII_BCM54XX_ECR, MII_BCM54XX_ECR_IM, 0);
+	if (rc < 0)
+		phydev_warn(phydev, "failed to update PHY ECR: %d\n", rc);
 
-	phy_write(phydev, MII_BCM54XX_SHD,
-		  MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_RGMII_MODE) |
-		  MII_BCM54XX_SHD_DATA(PFE_PHY_SHD_RGMII_MODE_VENDOR_VAL));
+	rc = phy_write(phydev, MII_BCM54XX_SHD,
+		       MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_RGMII_MODE) |
+		       MII_BCM54XX_SHD_DATA(PFE_PHY_SHD_RGMII_MODE_VENDOR_VAL));
+	if (rc < 0)
+		phydev_warn(phydev, "failed to write PHY RGMII mode shadow: %d\n", rc);
 }
 
 static int pfe_phy_bcm54612e_fixup(struct phy_device *phydev)
@@ -95,6 +97,7 @@ static int pfe_phy_bcm54612e_fixup(struct phy_device *phydev)
 	if (!pfe_mii_bus || phydev->mdio.bus != pfe_mii_bus)
 		return 0;
 
+	phydev->dev_flags |= PHY_BRCM_RX_REFCLK_UNUSED;
 	pfe_phy_restore_led_mode(phydev);
 	return 0;
 }
@@ -315,7 +318,7 @@ static int pfe_phy_init(struct net_device *dev)
 	}
 
 	phydev = of_phy_connect(dev, phy_np, pfe_eth_adjust_link,
-				PHY_BRCM_RX_REFCLK_UNUSED, priv->phy_mode);
+				0, priv->phy_mode);
 	of_node_put(phy_np);
 	if (!phydev) {
 		netdev_err(dev, "of_phy_connect() failed\n");
@@ -783,12 +786,9 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 		}
 	}
 
-	skb_tx_timestamp(skb);
-
 	rc = hif_lib_xmit_pkt_sg(&priv->client, PFE_ETH_TXQ,
 				 skb->data, skb_headlen(skb),
-				 frag_segs, nr_frag_segs, ctrl, skb,
-				 dev, pkt_len);
+				 frag_segs, nr_frag_segs, ctrl, skb, dev);
 	if (unlikely(rc)) {
 		pfe_eth_unmap_frag_segs(dma_dev, frag_segs, nr_frag_segs);
 		if (rc == -EBUSY) {
@@ -836,12 +836,13 @@ static void pfe_eth_tx_timeout(struct net_device *dev, unsigned int txqueue)
 	hif_tx_dma_start();
 	spin_unlock_bh(&hif->tx_lock);
 
-	if (hif_lib_tx_pending(&priv->client)) {
-		spin_lock_bh(&priv->tx_clean_lock);
-		if (!priv->closing && netif_running(dev))
+	spin_lock_bh(&priv->tx_clean_lock);
+	if (!priv->closing && netif_running(dev)) {
+		__pfe_eth_maybe_wake_txq(priv);
+		if (hif_lib_tx_pending(&priv->client))
 			__pfe_eth_request_tx_irq_locked(priv);
-		spin_unlock_bh(&priv->tx_clean_lock);
 	}
+	spin_unlock_bh(&priv->tx_clean_lock);
 }
 
 static int pfe_eth_get_hash(const u8 *addr)
@@ -1182,8 +1183,6 @@ static int pfe_eth_probe_gem(struct pfe *pfe, struct device_node *np, unsigned i
 	if (of_get_phy_mode(np, &priv->phy_mode))
 		priv->phy_mode = PHY_INTERFACE_MODE_MII;
 
-	if (pfe_boot_mac_param[0])
-		pfe_parse_mac_str(pfe_boot_mac_param);
 	if (of_get_ethdev_address(np, dev)) {
 		if (pfe_boot_mac_valid[id])
 			eth_hw_addr_set(dev, pfe_boot_mac_addr[id]);
@@ -1213,6 +1212,9 @@ int pfe_eth_init(struct pfe *pfe)
 	struct device_node *mdio_np;
 	struct device_node *np;
 	int rc;
+
+	if (pfe_boot_mac_param[0])
+		pfe_parse_mac_str(pfe_boot_mac_param);
 
 	pfe->clk_gem_tx = devm_clk_get_enabled(pfe->dev, "gemtx");
 	if (IS_ERR(pfe->clk_gem_tx))

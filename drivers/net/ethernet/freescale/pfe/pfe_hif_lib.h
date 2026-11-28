@@ -81,7 +81,6 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 			void *head_data, unsigned int head_len,
 			const struct pfe_tx_sg_seg *frag_segs,
 			unsigned int nr_frags, u32 client_ctrl,
-			struct sk_buff *skb, struct net_device *dev,
-			unsigned int pkt_len);
+			struct sk_buff *skb, struct net_device *dev);
 
 #endif /* _PFE_HIF_LIB_H_ */

@@ -4,9 +4,11 @@
  * for LS1024A PFE (Linux 6.18).
  */
 
+#include <linux/cache.h>
 #include <linux/kernel.h>
 #include <linux/netdevice.h>
 #include <linux/rcupdate.h>
+#include <linux/skbuff.h>
 #include <linux/slab.h>
 
 #include "pfe_mod.h"
@@ -29,7 +31,7 @@ int hif_lib_client_register(struct hif_client_s *client)
 		return -EINVAL;
 
 	WRITE_ONCE(pfe->hif_client[client->id], client);
-	hif_process_client_req(&pfe->hif, REQUEST_CL_REGISTER, client->id, 0);
+	hif_process_client_req(&pfe->hif, REQUEST_CL_REGISTER, client->id);
 
 	return 0;
 }
@@ -44,7 +46,7 @@ int hif_lib_client_unregister(struct hif_client_s *client)
 
 	pfe = client->pfe;
 
-	hif_process_client_req(&pfe->hif, REQUEST_CL_UNREGISTER, client->id, 0);
+	hif_process_client_req(&pfe->hif, REQUEST_CL_UNREGISTER, client->id);
 	WRITE_ONCE(pfe->hif_client[client->id], NULL);
 	synchronize_rcu();
 	napi_synchronize(&pfe->hif.napi);
@@ -108,16 +110,13 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 			void *head_data, unsigned int head_len,
 			const struct pfe_tx_sg_seg *frag_segs,
 			unsigned int nr_frags, u32 client_ctrl,
-			struct sk_buff *skb, struct net_device *dev,
-			unsigned int pkt_len)
+			struct sk_buff *skb, struct net_device *dev)
 {
 	struct pfe_hif *hif;
 	struct pfe_tx_sg_seg segs[PFE_TX_MAX_SG_DESCS];
 	unsigned int nr_descs = 1 + nr_frags;
 	unsigned int i;
 	int rc;
-
-	(void)pkt_len;
 
 	if (unlikely(!client || !client->pfe ||
 		     client->id < 0 || client->id >= HIF_CLIENTS_MAX ||
@@ -150,6 +149,9 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 		return -ENODEV;
 	}
 
+	if (skb)
+		skb_tx_timestamp(skb);
+
 	rc = __hif_xmit_pkt_sg(hif, client->id, segs, nr_descs, skb);
 	if (unlikely(rc)) {
 		spin_unlock_bh(&hif->tx_lock);
@@ -181,7 +183,13 @@ int pfe_hif_lib_init(struct pfe *pfe)
 	};
 	struct page_pool *pool;
 
+	/*
+	 * LS1024A ARM Cortex-A9 uses non-coherent DMA: ensure page_pool
+	 * fragments and packet headrooms align to CPU cache-line boundaries.
+	 */
 	BUILD_BUG_ON(PFE_BUF_SIZE > PAGE_SIZE);
+	BUILD_BUG_ON(!IS_ALIGNED(PFE_PKT_HEADROOM, SMP_CACHE_BYTES));
+	BUILD_BUG_ON(!IS_ALIGNED(PFE_BUF_SIZE, SMP_CACHE_BYTES));
 
 	pool = page_pool_create(&pp_params);
 	if (IS_ERR(pool)) {

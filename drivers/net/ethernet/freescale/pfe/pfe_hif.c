@@ -4,6 +4,7 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -18,7 +19,17 @@
 #include "pfe_hif.h"
 #include "pfe_hif_lib.h"
 
-#define HIF_INT_MASK	(HIF_INT | HIF_RXPKT_INT | HIF_TXPKT_INT)
+#define HIF_INT_ALL_MASK	(HIF_INT | HIF_RXPKT_INT | HIF_TXPKT_INT)
+
+static inline u32 hif_active_int_mask(const struct pfe_hif *hif)
+{
+	u32 mask = HIF_INT | HIF_RXPKT_INT;
+
+	if (hif->tx_irq_clients)
+		mask |= HIF_TXPKT_INT;
+
+	return mask;
+}
 
 static inline struct pfe *hif_to_pfe(struct pfe_hif *hif)
 {
@@ -153,6 +164,8 @@ static int pfe_hif_init_buffers(struct pfe_hif *hif)
 		       BD_CTRL_DESC_EN | BD_BUF_LEN(pfe_pkt_size), &desc->ctrl);
 	}
 
+	/* Ensure all RX descriptors are visible in DRAM before programming BDP. */
+	wmb();
 	WRITE_ONCE(hif->RxtocleanIndex, 0);
 	writel((u32)(uintptr_t)first_desc_p, HIF_RX_BDP_ADDR);
 
@@ -173,6 +186,8 @@ static int pfe_hif_init_buffers(struct pfe_hif *hif)
 		writel(0, &desc->status);
 	}
 
+	/* Ensure all TX descriptors are visible in DRAM before programming BDP. */
+	wmb();
 	WRITE_ONCE(hif->TxAvail, hif->TxRingSize);
 	WRITE_ONCE(hif->Txtosend, 0);
 	WRITE_ONCE(hif->Txtoclean, 0);
@@ -220,13 +235,12 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 			goto program_desc;
 		}
 
-		if (likely(len > 0))
-			dma_sync_single_for_cpu(hif->dev, rx_buf->dma,
-						min_t(unsigned int, len, pfe_pkt_size),
-						DMA_FROM_DEVICE);
-
-		if (unlikely(!(ctrl & BD_CTRL_LIFM) || len < sizeof(*pkt_hdr)))
+		if (unlikely(!(ctrl & BD_CTRL_LIFM) || len < sizeof(*pkt_hdr) ||
+			     len > pfe_pkt_size))
 			goto drop_rearm;
+
+		dma_sync_single_for_cpu(hif->dev, rx_buf->dma, len,
+					DMA_FROM_DEVICE);
 
 		pkt_hdr = (struct hif_hdr *)rx_buf->pkt;
 		cid = pkt_hdr->client_id;
@@ -446,6 +460,13 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 	wmb();
 	writel(first_ctrl, &first_desc->ctrl);
 
+	/*
+	 * On ARM Cortex-A9 (LS1024A), writel() orders writes before the store
+	 * but not after it; flush descriptor 0 to coherent DRAM before kicking
+	 * the TX DMA MMIO control register.
+	 */
+	wmb();
+
 	WRITE_ONCE(hif->Txtosend, tts);
 	WRITE_ONCE(hif->TxAvail, hif->TxAvail - nr_descs);
 	hif->client_tx_pending[client_id] += nr_descs;
@@ -455,12 +476,10 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 	return 0;
 }
 
-void hif_process_client_req(struct pfe_hif *hif, int req, int data1, int data2)
+void hif_process_client_req(struct pfe_hif *hif, int req, int data1)
 {
 	unsigned long flags;
 	int id = data1;
-
-	(void)data2;
 
 	if (id < 0 || id >= HIF_CLIENTS_MAX)
 		return;
@@ -480,6 +499,9 @@ void hif_process_client_req(struct pfe_hif *hif, int req, int data1, int data2)
 
 		spin_lock_irqsave(&hif->irq_lock, flags);
 		clear_bit(id, &hif->tx_irq_clients);
+		if (likely(hif->started) && !hif->tx_irq_clients)
+			writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_TXPKT_INT,
+				       HIF_INT_ENABLE);
 		spin_unlock_irqrestore(&hif->irq_lock, flags);
 		break;
 
@@ -492,22 +514,39 @@ void pfe_hif_request_tx_irq(struct pfe_hif *hif, unsigned int client_id)
 {
 	unsigned long flags;
 
-	if (client_id < HIF_CLIENTS_MAX) {
-		spin_lock_irqsave(&hif->irq_lock, flags);
-		set_bit(client_id, &hif->tx_irq_clients);
-		spin_unlock_irqrestore(&hif->irq_lock, flags);
+	if (client_id >= HIF_CLIENTS_MAX)
+		return;
+
+	spin_lock_irqsave(&hif->irq_lock, flags);
+	set_bit(client_id, &hif->tx_irq_clients);
+	if (likely(hif->started)) {
+		u32 int_enable = readl_relaxed(HIF_INT_ENABLE);
+
+		/*
+		 * Only unmask HIF_TXPKT_INT immediately if NAPI is idle; when
+		 * NAPI is active, pfe_hif_rx_poll() will apply
+		 * hif_active_int_mask() upon napi_complete_done().
+		 */
+		if (int_enable & HIF_RXPKT_INT)
+			writel_relaxed(int_enable | HIF_TXPKT_INT,
+				       HIF_INT_ENABLE);
 	}
+	spin_unlock_irqrestore(&hif->irq_lock, flags);
 }
 
 void pfe_hif_release_tx_irq(struct pfe_hif *hif, unsigned int client_id)
 {
 	unsigned long flags;
 
-	if (client_id < HIF_CLIENTS_MAX) {
-		spin_lock_irqsave(&hif->irq_lock, flags);
-		clear_bit(client_id, &hif->tx_irq_clients);
-		spin_unlock_irqrestore(&hif->irq_lock, flags);
-	}
+	if (client_id >= HIF_CLIENTS_MAX)
+		return;
+
+	spin_lock_irqsave(&hif->irq_lock, flags);
+	clear_bit(client_id, &hif->tx_irq_clients);
+	if (likely(hif->started) && !hif->tx_irq_clients)
+		writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_TXPKT_INT,
+			       HIF_INT_ENABLE);
+	spin_unlock_irqrestore(&hif->irq_lock, flags);
 }
 
 static int pfe_hif_rx_poll(struct napi_struct *napi, int budget)
@@ -533,8 +572,10 @@ static int pfe_hif_rx_poll(struct napi_struct *napi, int budget)
 		if (napi_complete_done(napi, work_done)) {
 			spin_lock_irqsave(&hif->irq_lock, flags);
 			if (likely(hif->started))
-				writel_relaxed(readl_relaxed(HIF_INT_ENABLE) |
-					       HIF_INT_MASK, HIF_INT_ENABLE);
+				writel_relaxed((readl_relaxed(HIF_INT_ENABLE) &
+						~HIF_INT_ALL_MASK) |
+					       hif_active_int_mask(hif),
+					       HIF_INT_ENABLE);
 			spin_unlock_irqrestore(&hif->irq_lock, flags);
 		}
 	} else {
@@ -562,14 +603,14 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 	spin_lock(&hif->irq_lock);
 	int_status = readl_relaxed(HIF_INT_SRC);
 	int_enable = readl_relaxed(HIF_INT_ENABLE);
-	active = int_status & int_enable & HIF_INT_MASK;
+	active = int_status & int_enable & HIF_INT_ALL_MASK;
 	if (!active) {
 		spin_unlock(&hif->irq_lock);
 		return IRQ_NONE;
 	}
 
 	writel_relaxed(active, HIF_INT_SRC);
-	writel_relaxed(int_enable & ~HIF_INT_MASK, HIF_INT_ENABLE);
+	writel_relaxed(int_enable & ~HIF_INT_ALL_MASK, HIF_INT_ENABLE);
 	spin_unlock(&hif->irq_lock);
 
 	if (active & HIF_TXPKT_INT)
@@ -618,7 +659,8 @@ int pfe_hif_init(struct pfe *pfe)
 
 	spin_lock_irqsave(&hif->irq_lock, flags);
 	hif->started = 0;
-	writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_MASK, HIF_INT_ENABLE);
+	writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_ALL_MASK,
+		       HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
 	err = devm_request_irq(pfe->dev, hif->irq, hif_isr, 0, "pfe_hif", hif);
@@ -644,7 +686,8 @@ int pfe_hif_init(struct pfe *pfe)
 
 	spin_lock_irqsave(&hif->irq_lock, flags);
 	hif->started = 1;
-	writel_relaxed(readl_relaxed(HIF_INT_ENABLE) | HIF_INT_MASK, HIF_INT_ENABLE);
+	writel_relaxed((readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_ALL_MASK) |
+		       hif_active_int_mask(hif), HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
 	return 0;
@@ -669,11 +712,14 @@ void pfe_hif_exit(struct pfe *pfe)
 
 	spin_lock_irqsave(&hif->irq_lock, flags);
 	hif->started = 0;
-	writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_MASK, HIF_INT_ENABLE);
+	writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_ALL_MASK,
+		       HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
 	hif_rx_disable();
 	hif_tx_disable();
+	/* Allow any in-flight AXI/AHB DMA bursts on LS1024A to quiesce. */
+	usleep_range(100, 200);
 
 	devm_free_irq(pfe->dev, hif->irq, hif);
 	if (pfe->wol_irq > 0)
