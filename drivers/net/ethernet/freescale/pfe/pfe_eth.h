@@ -20,6 +20,7 @@
 #ifndef _PFE_ETH_H_
 #define _PFE_ETH_H_
 
+#include <linux/atomic.h>
 #include <linux/mii.h>
 #include <linux/netdevice.h>
 #include <linux/phy.h>
@@ -35,13 +36,13 @@
 #define EMAC_MDIO_TIMEOUT	1000
 
 struct pfe_eth_sw_stats {
-	u64 tx_sg_pkts;
-	u64 tx_sg_frags;
-	u64 tx_sg_linearized;
-	u64 tx_queue_stops;
-	u64 tx_queue_wakes;
-	u64 tx_busy_retries;
-	u64 tx_timeouts;
+	atomic64_t tx_sg_pkts;
+	atomic64_t tx_sg_frags;
+	atomic64_t tx_sg_linearized;
+	atomic64_t tx_queue_stops;
+	atomic64_t tx_queue_wakes;
+	atomic64_t tx_busy_retries;
+	atomic64_t tx_timeouts;
 };
 
 struct pfe_eth_priv_s {
@@ -65,6 +66,7 @@ struct pfe_eth_priv_s {
 	spinlock_t lock;		/* protects oldspeed/oldduplex/oldlink below */
 	spinlock_t tx_clean_lock;	/* protects TX completion/BQL/stop-wake state */
 	unsigned int tx_wake_thres;
+	bool tx_irq_requested;
 	bool closing;
 
 	void __iomem *EMAC_baseaddr;

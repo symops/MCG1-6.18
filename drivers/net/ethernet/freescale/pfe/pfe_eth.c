@@ -43,6 +43,7 @@
  *    defensively rather than mishandle it if it ever does.
  */
 
+#include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/brcmphy.h>
 #include <linux/clk.h>
@@ -92,6 +93,118 @@ struct pfe_mdio_priv {
 static struct pfe_mdio_priv pfe_mdio_priv;
 static struct mii_bus *pfe_mii_bus;
 static struct net_device *pfe_gem0_netdev;
+
+/*
+ * Restores this PHY's LED-adjacent shadow registers to their vendor-
+ * matching values -- found by diffing raw register reads against the
+ * 3.2.26 vendor kernel on the same board. Two prior fixes already
+ * cover other real differences the same way: PHY_BRCM_RX_REFCLK_UNUSED
+ * (see pfe_phy_init() below) stops bcm54612e_config_init() from
+ * diverting LED4 to a CLK125 clock output, and this function's own ECR
+ * write undoes that same config_init()'s global interrupt/event mask
+ * (0x1000 here vs 0x0 on the vendor kernel, which never touches it).
+ *
+ * LEDS1 (shadow 0x0d, LED1/LED3 -- the "Link" LED): the generic
+ * Broadcom config_init() shared by every non-SFP chip this driver
+ * matches (drivers/net/phy/broadcom.c, right after the switch on
+ * phy_id) unconditionally reprograms this pin pair from its hardware-
+ * strap default (BCM_LED_SRC_LINKSPD1/LINKSPD2, 0x10 -- matching the
+ * vendor kernel exactly, which never touches this register at all)
+ * into BCM_LED_SRC_MULTICOLOR1 (0xaa) plus a Multicolor expansion-
+ * register LINK_ACT encoding -- its own comment there says this is
+ * meant for a single physical bi-color LED sharing both pins. This
+ * board instead has two separate single-color LEDs wired to LED1 and
+ * LED3 (confirmed: the vendor kernel's LED is lit *steady*, matching a
+ * plain link-speed indicator, not a blink-on-activity one), so forcing
+ * the bi-color pairing breaks that. Restored to the vendor-matching
+ * encoding here -- though on its own this wasn't sufficient to light
+ * it; see the RGMII_MODE write below for what actually was.
+ *
+ * RGMII Mode Selector (shadow 0x0b) -- not one of mainline's named LED
+ * registers, but this is the exact register the vendor's WD-specific
+ * bcm54610_config_init() hack (shared by BCM54610/BCM54612 in that
+ * tree) writes as a side effect of what its own comment describes as
+ * "disable half-duplex" (the real half-duplex-disable part is two
+ * separate writes to MII regs 4/9; this shadow-0x0b write is a third,
+ * distinct action the same function performs that this port never
+ * carried over -- dismissed early on as "not LED-related" based on the
+ * register's generic name alone, without checking the actual value).
+ * A full blind register sweep (every shadow reg 0x00-0x1f, every
+ * expansion reg on the three pages any BCM54xx code in this driver
+ * selects) diffed against the same sweep on the vendor kernel turned up
+ * this as the one meaningful difference among them: this port reads
+ * 0x009 here (hardware default, untouched) vs the vendor kernel's
+ * 0x08c -- which exactly matches the DATA field the WD hack's own raw
+ * MDIO writes encode (phy_write(0x1C, 0xAC8C) -- VAL=0x0b, DATA=0x08c).
+ * BCM54XX_SHD_RGMII_MODE is a real, documented-elsewhere-in-mainline
+ * register (bcm_phy_write_shadow(..., BCM54XX_SHD_RGMII_MODE, 0) is
+ * used for BCM50610/BCM50610M under PHY_BRCM_CLEAR_RGMII_MODE), so this
+ * genuinely configures something -- unlike TOP_MISC_LED_CTL, which a
+ * previous round found reads back unchanged no matter what's written
+ * (likely mostly reserved bits for this chip), this one is confirmed
+ * writable and vendor-nonzero.
+ *
+ * Registered via phy_register_fixup_for_uid() so phylib re-applies it
+ * after every config_init() (initial connect, phy_start/resume, or any
+ * subsequent PHY reset).
+ */
+#define PFE_PHY_SHD_RGMII_MODE_VENDOR_VAL	0x08c
+
+static void pfe_phy_restore_led_mode(struct phy_device *phydev)
+{
+	/*
+	 * LEDS1 (LED1/LED3, the "Link" LED): restored to the vendor-
+	 * matching hardware-default encoding (LINKSPD1/LINKSPD2 -- real
+	 * link-speed indication, not a blunt "always on"). Confirmed on
+	 * real hardware (putty.log.213) that the LED actually responds now
+	 * that RGMII_MODE (below) is also fixed -- earlier rounds tried
+	 * this same LEDS1 value (and a forced-all-on variant) without
+	 * RGMII_MODE fixed and got nothing, so RGMII_MODE was the real
+	 * missing piece, not LEDS1's content.
+	 */
+	u16 leds1 = BCM54XX_SHD_LEDS1_LED1(BCM_LED_SRC_LINKSPD1) |
+		    BCM54XX_SHD_LEDS1_LED3(BCM_LED_SRC_LINKSPD2);
+	int ecr;
+
+	phy_write(phydev, MII_BCM54XX_SHD,
+		  MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_LEDS1) |
+		  MII_BCM54XX_SHD_DATA(leds1));
+
+	/*
+	 * ECR.IM (global interrupt/event mask): confirmed real difference
+	 * vs. the vendor kernel (0x1000 here vs 0x0 there, neither kernel
+	 * ever using a real hardware IRQ line for this PHY either way --
+	 * see git log for the full writeup). Clear it to match; harmless.
+	 */
+	ecr = phy_read(phydev, MII_BCM54XX_ECR);
+	if (ecr < 0)
+		phydev_warn(phydev, "failed to read PHY ECR: %d\n", ecr);
+	else
+		phy_write(phydev, MII_BCM54XX_ECR, ecr & ~MII_BCM54XX_ECR_IM);
+
+	/* LEDS2 (LED0/LED2, "ACT"): deliberately left untouched -- this one
+	 * already works correctly on hardware defaults with no software
+	 * help on either kernel, so there's nothing to restore here.
+	 */
+
+	/*
+	 * RGMII Mode Selector (shadow 0x0b) -- the actual fix. Confirmed on
+	 * real hardware (putty.log.213): with 0x08c written, the "Link" LED
+	 * responds for the first time.
+	 */
+	phy_write(phydev, MII_BCM54XX_SHD,
+		  MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_RGMII_MODE) |
+		  MII_BCM54XX_SHD_DATA(PFE_PHY_SHD_RGMII_MODE_VENDOR_VAL));
+}
+
+static int pfe_phy_bcm54612e_fixup(struct phy_device *phydev)
+{
+	if (!pfe_mii_bus || phydev->mdio.bus != pfe_mii_bus)
+		return 0;
+
+	pfe_phy_restore_led_mode(phydev);
+	return 0;
+}
 
 static int pfe_mdio_wait_idle(void __iomem *emac_base)
 {
@@ -148,7 +261,7 @@ static int pfe_eth_mdio_reset(struct mii_bus *bus)
 static int pfe_eth_mdio_init(struct pfe *pfe, struct device_node *np)
 {
 	struct mii_bus *bus;
-	int rc, addr;
+	int rc;
 
 	pfe_mdio_priv.EMAC_baseaddr = EMAC1_BASE_ADDR;
 	/*
@@ -176,27 +289,21 @@ static int pfe_eth_mdio_init(struct pfe *pfe, struct device_node *np)
 	bus->parent = pfe->dev;
 	snprintf(bus->id, MII_BUS_ID_SIZE, "ls1024a-pfe-mdio");
 
+	pfe_mii_bus = bus;
+
+	rc = phy_register_fixup_for_uid(PHY_ID_BCM54612E, PHY_ID_MASK,
+					pfe_phy_bcm54612e_fixup);
+	if (rc)
+		dev_warn(pfe->dev, "failed to register BCM54612E PHY fixup: %d\n", rc);
+
 	rc = of_mdiobus_register(bus, np);
 	if (rc) {
 		dev_err(pfe->dev, "of_mdiobus_register() failed: %d\n", rc);
+		phy_unregister_fixup_for_uid(PHY_ID_BCM54612E, PHY_ID_MASK);
+		pfe_mii_bus = NULL;
 		mdiobus_free(bus);
 		return rc;
 	}
-
-	for (addr = 0; addr < PHY_MAX_ADDR; addr++) {
-		int id1 = mdiobus_read(bus, addr, MII_PHYSID1);
-		int id2 = mdiobus_read(bus, addr, MII_PHYSID2);
-
-		if (id1 < 0 || id2 < 0)
-			continue;
-		if ((id1 == 0xffff && id2 == 0xffff) || (id1 == 0 && id2 == 0))
-			continue;
-
-		dev_info(pfe->dev, "mdio: PHY responding at address %d (id %04x:%04x)\n",
-			 addr, id1, id2);
-	}
-
-	pfe_mii_bus = bus;
 
 	return 0;
 }
@@ -207,6 +314,7 @@ static void pfe_eth_mdio_exit(void)
 		return;
 
 	mdiobus_unregister(pfe_mii_bus);
+	phy_unregister_fixup_for_uid(PHY_ID_BCM54612E, PHY_ID_MASK);
 	mdiobus_free(pfe_mii_bus);
 	pfe_mii_bus = NULL;
 }
@@ -306,114 +414,10 @@ static void pfe_eth_adjust_link(struct net_device *dev)
 		new_state = 1;
 	}
 
+	spin_unlock_irqrestore(&priv->lock, flags);
+
 	if (new_state)
 		phy_print_status(phydev);
-
-	spin_unlock_irqrestore(&priv->lock, flags);
-}
-
-/*
- * Restores this PHY's LED-adjacent shadow registers to their vendor-
- * matching values -- found by diffing raw register reads against the
- * 3.2.26 vendor kernel on the same board. Two prior fixes already
- * cover other real differences the same way: PHY_BRCM_RX_REFCLK_UNUSED
- * (see pfe_phy_init() below) stops bcm54612e_config_init() from
- * diverting LED4 to a CLK125 clock output, and this function's own ECR
- * write undoes that same config_init()'s global interrupt/event mask
- * (0x1000 here vs 0x0 on the vendor kernel, which never touches it).
- *
- * LEDS1 (shadow 0x0d, LED1/LED3 -- the "Link" LED): the generic
- * Broadcom config_init() shared by every non-SFP chip this driver
- * matches (drivers/net/phy/broadcom.c, right after the switch on
- * phy_id) unconditionally reprograms this pin pair from its hardware-
- * strap default (BCM_LED_SRC_LINKSPD1/LINKSPD2, 0x10 -- matching the
- * vendor kernel exactly, which never touches this register at all)
- * into BCM_LED_SRC_MULTICOLOR1 (0xaa) plus a Multicolor expansion-
- * register LINK_ACT encoding -- its own comment there says this is
- * meant for a single physical bi-color LED sharing both pins. This
- * board instead has two separate single-color LEDs wired to LED1 and
- * LED3 (confirmed: the vendor kernel's LED is lit *steady*, matching a
- * plain link-speed indicator, not a blink-on-activity one), so forcing
- * the bi-color pairing breaks that. Restored to the vendor-matching
- * encoding here -- though on its own this wasn't sufficient to light
- * it; see the RGMII_MODE write below for what actually was.
- *
- * RGMII Mode Selector (shadow 0x0b) -- not one of mainline's named LED
- * registers, but this is the exact register the vendor's WD-specific
- * bcm54610_config_init() hack (shared by BCM54610/BCM54612 in that
- * tree) writes as a side effect of what its own comment describes as
- * "disable half-duplex" (the real half-duplex-disable part is two
- * separate writes to MII regs 4/9; this shadow-0x0b write is a third,
- * distinct action the same function performs that this port never
- * carried over -- dismissed early on as "not LED-related" based on the
- * register's generic name alone, without checking the actual value).
- * A full blind register sweep (every shadow reg 0x00-0x1f, every
- * expansion reg on the three pages any BCM54xx code in this driver
- * selects) diffed against the same sweep on the vendor kernel turned up
- * this as the one meaningful difference among them: this port reads
- * 0x009 here (hardware default, untouched) vs the vendor kernel's
- * 0x08c -- which exactly matches the DATA field the WD hack's own raw
- * MDIO writes encode (phy_write(0x1C, 0xAC8C) -- VAL=0x0b, DATA=0x08c).
- * BCM54XX_SHD_RGMII_MODE is a real, documented-elsewhere-in-mainline
- * register (bcm_phy_write_shadow(..., BCM54XX_SHD_RGMII_MODE, 0) is
- * used for BCM50610/BCM50610M under PHY_BRCM_CLEAR_RGMII_MODE), so this
- * genuinely configures something -- unlike TOP_MISC_LED_CTL, which a
- * previous round found reads back unchanged no matter what's written
- * (likely mostly reserved bits for this chip), this one is confirmed
- * writable and vendor-nonzero.
- *
- * Caller must run this after pfe_eth_start()/phy_start(), not right
- * after connecting -- see the comment at its one call site in
- * pfe_eth_open() for why (phy_start() unconditionally resumes the PHY,
- * which re-runs config_init and undoes this otherwise).
- */
-#define PFE_PHY_SHD_RGMII_MODE_VENDOR_VAL	0x08c
-
-static void pfe_phy_restore_led_mode(struct phy_device *phydev)
-{
-	/*
-	 * LEDS1 (LED1/LED3, the "Link" LED): restored to the vendor-
-	 * matching hardware-default encoding (LINKSPD1/LINKSPD2 -- real
-	 * link-speed indication, not a blunt "always on"). Confirmed on
-	 * real hardware (putty.log.213) that the LED actually responds now
-	 * that RGMII_MODE (below) is also fixed -- earlier rounds tried
-	 * this same LEDS1 value (and a forced-all-on variant) without
-	 * RGMII_MODE fixed and got nothing, so RGMII_MODE was the real
-	 * missing piece, not LEDS1's content.
-	 */
-	u16 leds1 = BCM54XX_SHD_LEDS1_LED1(BCM_LED_SRC_LINKSPD1) |
-		    BCM54XX_SHD_LEDS1_LED3(BCM_LED_SRC_LINKSPD2);
-	int ecr;
-
-	phy_write(phydev, MII_BCM54XX_SHD,
-		  MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_LEDS1) |
-		  MII_BCM54XX_SHD_DATA(leds1));
-
-	/*
-	 * ECR.IM (global interrupt/event mask): confirmed real difference
-	 * vs. the vendor kernel (0x1000 here vs 0x0 there, neither kernel
-	 * ever using a real hardware IRQ line for this PHY either way --
-	 * see git log for the full writeup). Clear it to match; harmless.
-	 */
-	ecr = phy_read(phydev, MII_BCM54XX_ECR);
-	if (ecr < 0)
-		netdev_warn(phydev->attached_dev, "failed to read PHY ECR: %d\n", ecr);
-	else
-		phy_write(phydev, MII_BCM54XX_ECR, ecr & ~MII_BCM54XX_ECR_IM);
-
-	/* LEDS2 (LED0/LED2, "ACT"): deliberately left untouched -- this one
-	 * already works correctly on hardware defaults with no software
-	 * help on either kernel, so there's nothing to restore here.
-	 */
-
-	/*
-	 * RGMII Mode Selector (shadow 0x0b) -- the actual fix. Confirmed on
-	 * real hardware (putty.log.213): with 0x08c written, the "Link" LED
-	 * responds for the first time.
-	 */
-	phy_write(phydev, MII_BCM54XX_SHD,
-		  MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_RGMII_MODE) |
-		  MII_BCM54XX_SHD_DATA(PFE_PHY_SHD_RGMII_MODE_VENDOR_VAL));
 }
 
 static int pfe_phy_init(struct net_device *dev)
@@ -559,23 +563,51 @@ static void __pfe_eth_reap_txq(struct pfe_eth_priv_s *priv, int qno, int count)
 		netdev_completed_queue(dev, completed_pkts, completed_bytes);
 }
 
+static void __pfe_eth_request_tx_irq_locked(struct pfe_eth_priv_s *priv)
+{
+	lockdep_assert_held(&priv->tx_clean_lock);
+
+	if (!priv->tx_irq_requested) {
+		pfe_hif_request_tx_irq(&priv->pfe->hif, priv->client.id);
+		priv->tx_irq_requested = true;
+	}
+}
+
+static void __pfe_eth_release_tx_irq_locked(struct pfe_eth_priv_s *priv)
+{
+	lockdep_assert_held(&priv->tx_clean_lock);
+
+	if (priv->tx_irq_requested) {
+		pfe_hif_release_tx_irq(&priv->pfe->hif, priv->client.id);
+		priv->tx_irq_requested = false;
+	}
+}
+
 /*
- * Wake a stopped netdev queue once available TX slots reach tx_wake_thres.
+ * Wake a stopped netdev queue once available TX slots reach tx_wake_thres,
+ * and release the TX completion IRQ once neither the driver nor BQL holds
+ * the TX queue stopped.
  * Must be called with priv->tx_clean_lock held.
  */
 static void __pfe_eth_maybe_wake_txq(struct pfe_eth_priv_s *priv, int qno)
 {
 	struct net_device *dev = priv->dev;
+	struct netdev_queue *txq = netdev_get_tx_queue(dev, 0);
 
 	lockdep_assert_held(&priv->tx_clean_lock);
 
-	if (unlikely(!priv->closing && netif_running(dev) && netif_queue_stopped(dev)) &&
+	if (unlikely(priv->closing || !netif_running(dev)))
+		return;
+
+	if (unlikely(netif_queue_stopped(dev)) &&
 	    hif_lib_tx_avail(&priv->client, qno) >= priv->tx_wake_thres) {
 		priv->tx_wake_thres = PFE_TX_WAKE_THRES;
-		pfe_hif_release_tx_irq(&priv->pfe->hif, priv->client.id);
-		priv->sw_stats.tx_queue_wakes++;
+		atomic64_inc(&priv->sw_stats.tx_queue_wakes);
 		netif_wake_queue(dev);
 	}
+
+	if (priv->tx_irq_requested && !netif_xmit_stopped(txq))
+		__pfe_eth_release_tx_irq_locked(priv);
 }
 
 static void __pfe_eth_flush_txq(struct pfe_eth_priv_s *priv, int qno, int count)
@@ -675,15 +707,22 @@ static int pfe_eth_event_handler(void *data, int event, int qno)
 
 	switch (event) {
 	case EVENT_RX_PKT_IND:
-		pfe_eth_rx_drain(priv, qno);
-		/* Edge-triggered -- re-arm so the next arrival indicates
-		 * again (see hif_lib_event_handler_start()'s own comment).
-		 */
-		hif_lib_event_handler_start(&priv->client, EVENT_RX_PKT_IND, qno);
+		do {
+			pfe_eth_rx_drain(priv, qno);
+		} while (hif_lib_event_handler_start(&priv->client,
+						     EVENT_RX_PKT_IND, qno) > 0);
 		break;
 	case EVENT_TXDONE_IND:
-		pfe_eth_flush_txq(priv, PFE_ETH_TXQ, EMAC_TXQ_DEPTH);
-		hif_lib_event_handler_start(&priv->client, EVENT_TXDONE_IND, qno);
+		if (unlikely(qno != PFE_ETH_TXQ)) {
+			hif_lib_event_handler_start(&priv->client,
+						    EVENT_TXDONE_IND, qno);
+			break;
+		}
+		do {
+			pfe_eth_flush_txq(priv, PFE_ETH_TXQ, EMAC_TXQ_DEPTH);
+		} while (hif_lib_event_handler_start(&priv->client,
+						     EVENT_TXDONE_IND,
+						     PFE_ETH_TXQ) > 0);
 		break;
 	default:
 		break;
@@ -704,9 +743,9 @@ static void __pfe_eth_stop_txq_locked(struct pfe_eth_priv_s *priv, unsigned int 
 	priv->tx_wake_thres = wake_thres;
 	if (!netif_queue_stopped(dev)) {
 		netif_stop_queue(dev);
-		priv->sw_stats.tx_queue_stops++;
+		atomic64_inc(&priv->sw_stats.tx_queue_stops);
 	}
-	pfe_hif_request_tx_irq(&priv->pfe->hif, priv->client.id);
+	__pfe_eth_request_tx_irq_locked(priv);
 	__pfe_eth_reap_txq(priv, PFE_ETH_TXQ, EMAC_TXQ_DEPTH);
 	__pfe_eth_maybe_wake_txq(priv, PFE_ETH_TXQ);
 }
@@ -715,15 +754,28 @@ static void __pfe_eth_tx_post_xmit(struct pfe_eth_priv_s *priv, int reap_count,
 				   unsigned int stop_thres, bool force_stop)
 {
 	unsigned int wake_thres = max_t(unsigned int, PFE_TX_WAKE_THRES, stop_thres);
+	struct netdev_queue *txq = netdev_get_tx_queue(priv->dev, 0);
 
 	lockdep_assert_held(&priv->tx_clean_lock);
 
 	__pfe_eth_reap_txq(priv, PFE_ETH_TXQ, reap_count);
 	if (unlikely(hif_lib_tx_avail(&priv->client, PFE_ETH_TXQ) < stop_thres) ||
-	    (force_stop && hif_lib_tx_avail(&priv->client, PFE_ETH_TXQ) < wake_thres))
+	    (force_stop && hif_lib_tx_avail(&priv->client, PFE_ETH_TXQ) < wake_thres)) {
 		__pfe_eth_stop_txq_locked(priv, wake_thres);
-	else
+	} else {
 		__pfe_eth_maybe_wake_txq(priv, PFE_ETH_TXQ);
+		if (unlikely(!priv->closing && netif_running(priv->dev) &&
+			     netif_xmit_stopped(txq))) {
+			/*
+			 * BQL (__QUEUE_STATE_STACK_XOFF) stopped the queue while
+			 * ring space is still above stop_thres: request TX IRQ so
+			 * completions call netdev_completed_queue() and reopen BQL.
+			 */
+			__pfe_eth_request_tx_irq_locked(priv);
+			__pfe_eth_reap_txq(priv, PFE_ETH_TXQ, EMAC_TXQ_DEPTH);
+			__pfe_eth_maybe_wake_txq(priv, PFE_ETH_TXQ);
+		}
+	}
 }
 
 /*
@@ -758,14 +810,25 @@ static void __pfe_eth_tx_post_xmit(struct pfe_eth_priv_s *priv, int reap_count,
  */
 static void pfe_eth_class_register_port(struct pfe_eth_priv_s *priv)
 {
-	unsigned long base = priv->pfe->class_phy_port_dmem + PFE_GEM0_ID * PHY_PORT_STRUCT_SIZE;
+	unsigned long base;
 	u8 mac_padded[8] = { 0 };
 	int id;
 
+	if (!priv->pfe->class_phy_port_dmem)
+		return;
+
+	base = priv->pfe->class_phy_port_dmem + priv->id * PHY_PORT_STRUCT_SIZE;
+
+	/*
+	 * struct physical_port places mac_addr[6] at offset 8..13 and u8 id at
+	 * offset 14; preserve/set id in mac_padded[6] so the 8-byte 32-bit
+	 * aligned DMEM write does not clobber it.
+	 */
 	memcpy(mac_padded, priv->dev->dev_addr, ETH_ALEN);
+	mac_padded[ETH_ALEN] = priv->id;
 
 	for (id = CLASS0_ID; id <= CLASS_MAX_ID; id++) {
-		pe_dmem_write(id, PFE_GEM0_ID, base + PHY_PORT_ITF_INDEX_OFF, 1);
+		pe_dmem_write(id, priv->id, base + PHY_PORT_ITF_INDEX_OFF, 1);
 		pe_dmem_memcpy_to32(id, base + PHY_PORT_MAC_ADDR_OFF, mac_padded, sizeof(mac_padded));
 	}
 }
@@ -790,6 +853,7 @@ static int pfe_eth_open(struct net_device *dev)
 	spin_lock_bh(&priv->tx_clean_lock);
 	priv->closing = false;
 	priv->tx_wake_thres = PFE_TX_WAKE_THRES;
+	priv->tx_irq_requested = false;
 	spin_unlock_bh(&priv->tx_clean_lock);
 
 	rc = hif_lib_client_register(client);
@@ -830,26 +894,6 @@ static int pfe_eth_open(struct net_device *dev)
 	}
 
 	pfe_eth_start(priv);
-
-	/*
-	 * Must run after pfe_eth_start(), not right after connecting in
-	 * pfe_phy_init() -- confirmed on real hardware (putty.log.203/204/
-	 * 205) that the write lands fine at connect() time but is gone
-	 * again by the time link-up is reported a few ms later. Root cause:
-	 * pfe_eth_start()'s phy_start() unconditionally calls
-	 * __phy_resume() (drivers/net/phy/phy.c) regardless of whether the
-	 * PHY was ever actually suspended, which for this driver calls
-	 * bcm54xx_resume() -> ends by re-running bcm54xx_config_init() --
-	 * the exact function whose LED1/LED3 multicolor override and ECR
-	 * interrupt masking this fix exists to undo. of_phy_connect()
-	 * itself already goes through the same config_init/resume dance
-	 * once internally (phy_attach_direct() calls phy_init_hw() then
-	 * unconditionally phy_resume()), so the value written in
-	 * pfe_phy_init() never had a chance regardless -- this is the
-	 * first point after phy_start() where it can actually stick.
-	 */
-	if (priv->phydev)
-		pfe_phy_restore_led_mode(priv->phydev);
 
 	spin_lock_bh(&priv->tx_clean_lock);
 	priv->tx_wake_thres = PFE_TX_WAKE_THRES;
@@ -913,6 +957,7 @@ static int pfe_eth_close(struct net_device *dev)
 	 * its skb without calling netdev_completed_queue() on a reset queue.
 	 */
 	priv->tx_wake_thres = 0;
+	__pfe_eth_release_tx_irq_locked(priv);
 	netdev_reset_queue(dev);
 	spin_unlock_bh(&priv->tx_clean_lock);
 
@@ -953,6 +998,9 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 	u32 ctrl = 0;
 	int rc;
 
+	BUILD_BUG_ON(ETH_FRAME_LEN + VLAN_HLEN + sizeof(struct hif_hdr) >
+		     PFE_HIF_MAX_BD_LEN);
+
 	/* The class PE computes the IPv4 header and TCP/UDP checksums when
 	 * HIF_CTRL_TX_CHECKSUM is set in the HIF header (vendor
 	 * pfe_eth_send_packet() does the same for CHECKSUM_PARTIAL).
@@ -984,7 +1032,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 		 * so NETDEV_TX_BUSY returns an unmodified skb.
 		 */
 		if (unlikely(hif_lib_tx_avail(&priv->client, PFE_ETH_TXQ) < req_descs)) {
-			priv->sw_stats.tx_busy_retries++;
+			atomic64_inc(&priv->sw_stats.tx_busy_retries);
 			spin_lock_bh(&priv->tx_clean_lock);
 			__pfe_eth_tx_post_xmit(priv, EMAC_TXQ_DEPTH,
 						max_t(unsigned int, PFE_TX_STOP_THRES, req_descs),
@@ -994,7 +1042,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 		}
 
 		if (need_linearize) {
-			priv->sw_stats.tx_sg_linearized++;
+			atomic64_inc(&priv->sw_stats.tx_sg_linearized);
 			if (skb_linearize(skb)) {
 				dev_kfree_skb_any(skb);
 				dev_core_stats_tx_dropped_inc(dev);
@@ -1002,13 +1050,19 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 			}
 		}
 	} else if (unlikely(hif_lib_tx_avail(&priv->client, PFE_ETH_TXQ) < req_descs)) {
-		priv->sw_stats.tx_busy_retries++;
+		atomic64_inc(&priv->sw_stats.tx_busy_retries);
 		spin_lock_bh(&priv->tx_clean_lock);
 		__pfe_eth_tx_post_xmit(priv, EMAC_TXQ_DEPTH,
 					PFE_TX_STOP_THRES, true);
 		spin_unlock_bh(&priv->tx_clean_lock);
 		return NETDEV_TX_BUSY;
 	}
+
+	if (eth_skb_pad(skb)) {
+		dev_core_stats_tx_dropped_inc(dev);
+		return NETDEV_TX_OK;
+	}
+	pkt_len = skb->len;
 
 	if (skb_headlen(skb) < min_t(unsigned int, pkt_len, PFE_TX_MIN_HEADLEN) &&
 	    !pskb_may_pull(skb, min_t(unsigned int, pkt_len, PFE_TX_MIN_HEADLEN))) {
@@ -1072,6 +1126,8 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 		}
 	}
 
+	skb_tx_timestamp(skb);
+
 	/*
 	 * Do not acquire hif->tx_lock here: hif_lib_xmit_pkt_sg() takes
 	 * hif->tx_lock internally (spin_lock_bh() is non-reentrant, and
@@ -1085,10 +1141,12 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 	if (unlikely(rc)) {
 		pfe_eth_unmap_frag_segs(dma_dev, frag_segs, nr_frag_segs);
 		if (rc == -EBUSY) {
-			priv->sw_stats.tx_busy_retries++;
+			atomic64_inc(&priv->sw_stats.tx_busy_retries);
 			spin_lock_bh(&priv->tx_clean_lock);
 			__pfe_eth_tx_post_xmit(priv, EMAC_TXQ_DEPTH,
-						PFE_TX_STOP_THRES, true);
+						max_t(unsigned int, PFE_TX_STOP_THRES,
+						      1 + nr_frag_segs),
+						true);
 			spin_unlock_bh(&priv->tx_clean_lock);
 			return NETDEV_TX_BUSY;
 		}
@@ -1099,8 +1157,8 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 
 	dev_sw_netstats_tx_add(dev, 1, pkt_len);
 	if (nr_frag_segs) {
-		priv->sw_stats.tx_sg_pkts++;
-		priv->sw_stats.tx_sg_frags += nr_frag_segs;
+		atomic64_inc(&priv->sw_stats.tx_sg_pkts);
+		atomic64_add(nr_frag_segs, &priv->sw_stats.tx_sg_frags);
 	}
 
 	spin_lock_bh(&priv->tx_clean_lock);
@@ -1121,13 +1179,24 @@ static void pfe_eth_tx_timeout(struct net_device *dev, unsigned int txqueue)
 	u32 bd_ctrl = (hif->TxBase && ttc < hif->TxRingSize) ?
 		      READ_ONCE(hif->TxBase[ttc].ctrl) : 0;
 
-	priv->sw_stats.tx_timeouts++;
+	atomic64_inc(&priv->sw_stats.tx_timeouts);
 	netdev_warn(dev, "TX timeout (q=%u pending=%u r=%u w=%u ack=%u | hif avail=%u send=%u clean=%u bd_ctrl=%#x)\n",
-		    txqueue, q->tx_pending, q->read_idx, q->write_idx, hq->ack_idx,
+		    txqueue, READ_ONCE(q->tx_pending), READ_ONCE(q->read_idx),
+		    READ_ONCE(q->write_idx), READ_ONCE(hq->ack_idx),
 		    READ_ONCE(hif->TxAvail), READ_ONCE(hif->Txtosend), ttc, bd_ctrl);
 
 	pfe_eth_flush_txq(priv, PFE_ETH_TXQ, EMAC_TXQ_DEPTH);
+
+	hif_tx_lock(hif);
 	hif_tx_dma_start();
+	hif_tx_unlock(hif);
+
+	if (READ_ONCE(q->tx_pending)) {
+		spin_lock_bh(&priv->tx_clean_lock);
+		if (!priv->closing && netif_running(dev))
+			__pfe_eth_request_tx_irq_locked(priv);
+		spin_unlock_bh(&priv->tx_clean_lock);
+	}
 }
 
 /*
@@ -1354,13 +1423,13 @@ static void pfe_ethtool_get_stats(struct net_device *dev,
 	struct pfe_hif *hif = &priv->pfe->hif;
 	int i = 0;
 
-	data[i++] = priv->sw_stats.tx_sg_pkts;
-	data[i++] = priv->sw_stats.tx_sg_frags;
-	data[i++] = priv->sw_stats.tx_sg_linearized;
-	data[i++] = priv->sw_stats.tx_queue_stops;
-	data[i++] = priv->sw_stats.tx_queue_wakes;
-	data[i++] = priv->sw_stats.tx_busy_retries;
-	data[i++] = priv->sw_stats.tx_timeouts;
+	data[i++] = atomic64_read(&priv->sw_stats.tx_sg_pkts);
+	data[i++] = atomic64_read(&priv->sw_stats.tx_sg_frags);
+	data[i++] = atomic64_read(&priv->sw_stats.tx_sg_linearized);
+	data[i++] = atomic64_read(&priv->sw_stats.tx_queue_stops);
+	data[i++] = atomic64_read(&priv->sw_stats.tx_queue_wakes);
+	data[i++] = atomic64_read(&priv->sw_stats.tx_busy_retries);
+	data[i++] = atomic64_read(&priv->sw_stats.tx_timeouts);
 	data[i++] = hif_lib_tx_avail(&priv->client, PFE_ETH_TXQ);
 	data[i++] = READ_ONCE(hif->TxAvail);
 	data[i++] = READ_ONCE(hif->tx_irq_count);
@@ -1439,7 +1508,8 @@ static void pfe_parse_mac_str(const char *str)
 
 	strscpy(buf, str, sizeof(buf));
 	tok = strsep(&p, ",");
-	if (tok && *tok && mac_pton(tok, pfe_boot_mac_addr))
+	if (tok && *tok && mac_pton(tok, pfe_boot_mac_addr) &&
+	    is_valid_ether_addr(pfe_boot_mac_addr))
 		pfe_boot_mac_addr_valid = true;
 }
 
@@ -1452,7 +1522,7 @@ static int __init pfe_mac_addr_setup(char *str)
 __setup("mac_addr=", pfe_mac_addr_setup);
 #endif
 
-static char pfe_boot_mac_param[18];
+static char pfe_boot_mac_param[64];
 module_param_string(mac_addr, pfe_boot_mac_param, sizeof(pfe_boot_mac_param), 0444);
 MODULE_PARM_DESC(mac_addr, "Initial MAC address for GEM0");
 
@@ -1488,6 +1558,8 @@ static int pfe_eth_probe_gem0(struct pfe *pfe, struct device_node *np)
 	 */
 	extphy_clk = of_clk_get_by_name(np, "extphy");
 	if (IS_ERR(extphy_clk)) {
+		if (PTR_ERR(extphy_clk) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
 		dev_warn(pfe->dev, "%pOF: no extphy clock (rc=%ld) -- MDIO may stop working after boot\n",
 			 np, PTR_ERR(extphy_clk));
 	} else {

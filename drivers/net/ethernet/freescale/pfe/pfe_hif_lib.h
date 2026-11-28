@@ -198,6 +198,13 @@ static inline dma_addr_t pfe_hif_buf_map(struct device *dev, void *pkt)
 		return DMA_MAPPING_ERROR;
 	}
 
+	if (unlikely(upper_32_bits(dma))) {
+		WARN_ON_ONCE(1);
+		dma_unmap_single(dev, dma, PFE_PKT_SIZE, DMA_FROM_DEVICE);
+		*(dma_addr_t *)(pkt - PFE_PKT_HEADROOM) = DMA_MAPPING_ERROR;
+		return DMA_MAPPING_ERROR;
+	}
+
 	*(dma_addr_t *)(pkt - PFE_PKT_HEADROOM) = dma;
 
 	return dma;
@@ -272,14 +279,12 @@ void *hif_lib_receive_pkt(struct hif_client_s *client, int qno, int *len, int *o
 			   unsigned int *rx_ctrl, unsigned int *desc_ctrl, void **priv_data);
 
 /*
- * Rx re-arm (Stage P8) -- call after draining a client's Rx queue for
- * the given (event, qno) pair in response to hif_lib_indicate_client()
- * calling this client's event_handler. hif_lib_indicate_client() is
- * edge-triggered (queue_mask[] latches once until cleared here), so
- * skipping this call would mean this queue never gets indicated again.
- * Also re-checks for a packet that arrived during the drain (a race
- * between "queue looked empty" and "mask cleared") and re-indicates
- * immediately if so, rather than risking a missed wakeup.
+ * Re-arm edge-triggered indication for (event, qno) after draining its queue.
+ * Clears the latched bit in queue_mask[] and re-checks for items that arrived
+ * concurrently before the clear:
+ *  - returns 1 if pending work was found and re-latched (caller should loop)
+ *  - returns 0 if armed cleanly (or another CPU already latched it)
+ *  - returns -1 on invalid arguments
  */
 int hif_lib_event_handler_start(struct hif_client_s *client, int event, int qno);
 

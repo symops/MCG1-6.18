@@ -116,6 +116,7 @@ struct hif_desc_sw {
 	u8 client_id;
 	u8 q_no;
 	u8 map_type;
+	bool is_last;
 };
 
 struct pfe_tx_sg_seg {
@@ -199,6 +200,7 @@ struct pfe_hif {
 int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id, unsigned int q_no,
 		      const struct pfe_tx_sg_seg *segs, unsigned int nr_descs);
 void __hif_tx_done_process(struct pfe_hif *hif, int count);
+void pfe_tx_do_cleanup(struct pfe_hif *hif);
 void pfe_hif_tx_orphan_client(struct pfe_hif *hif, unsigned int client_id,
 			      struct hif_client_tx_queue *q);
 void pfe_hif_request_tx_irq(struct pfe_hif *hif, unsigned int client_id);
@@ -212,6 +214,7 @@ static inline void hif_tx_done_process(struct pfe_hif *hif, int count)
 	spin_lock_bh(&hif->tx_lock);
 	__hif_tx_done_process(hif, count);
 	spin_unlock_bh(&hif->tx_lock);
+	pfe_tx_do_cleanup(hif);
 }
 
 static inline void hif_tx_lock(struct pfe_hif *hif)
