@@ -12,8 +12,8 @@
 #include <linux/slab.h>
 
 #include "pfe_mod.h"
-#include "pfe_hif.h"
 #include "pfe_hif_lib.h"
+#include "pfe_hw_lib.h"
 
 unsigned int pfe_pkt_size = PFE_PKT_SIZE;
 unsigned int pfe_pkt_headroom = PFE_PKT_HEADROOM;
@@ -45,7 +45,6 @@ int hif_lib_client_unregister(struct hif_client_s *client)
 		return -EINVAL;
 
 	pfe = client->pfe;
-
 	hif_process_client_req(&pfe->hif, REQUEST_CL_UNREGISTER, client->id);
 	WRITE_ONCE(pfe->hif_client[client->id], NULL);
 	synchronize_rcu();
@@ -54,6 +53,10 @@ int hif_lib_client_unregister(struct hif_client_s *client)
 	return 0;
 }
 
+/*
+ * Write the 6-byte struct hif_hdr directly into the headroom ahead of the
+ * payload so the HIF DMA engine reads header + packet as one contiguous segment.
+ */
 static inline void hif_hdr_write(struct hif_hdr *pkt_hdr, unsigned int client_id,
 				  unsigned int qno, u32 client_ctrl)
 {
@@ -73,7 +76,6 @@ unsigned int hif_lib_tx_avail(struct hif_client_s *client)
 		return 0;
 
 	hif = &client->pfe->hif;
-
 	spin_lock_bh(&hif->tx_lock);
 	if (unlikely(!test_bit(client->id, &hif->client_active)))
 		avail = 0;
@@ -94,7 +96,6 @@ unsigned int hif_lib_tx_pending(struct hif_client_s *client)
 		return 0;
 
 	hif = &client->pfe->hif;
-
 	spin_lock_bh(&hif->tx_lock);
 	pending = hif->client_tx_pending[client->id];
 	spin_unlock_bh(&hif->tx_lock);
@@ -124,7 +125,6 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 		return -EINVAL;
 
 	hif = &client->pfe->hif;
-
 	head_data -= sizeof(struct hif_hdr);
 	head_len += sizeof(struct hif_hdr);
 	if (unlikely(head_len > PFE_HIF_MAX_BD_LEN))
@@ -142,7 +142,6 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 		segs[i + 1] = frag_segs[i];
 
 	spin_lock_bh(&hif->tx_lock);
-
 	if (unlikely(!test_bit(client->id, &hif->client_active))) {
 		spin_unlock_bh(&hif->tx_lock);
 		dma_unmap_single(hif->dev, segs[0].dma, segs[0].len, DMA_TO_DEVICE);
@@ -162,7 +161,6 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 	/* Account the exact skb->len that __hif_tx_done_process() will complete. */
 	if (dev && skb)
 		netdev_sent_queue(dev, skb->len);
-
 	spin_unlock_bh(&hif->tx_lock);
 
 	return 0;
@@ -186,6 +184,8 @@ int pfe_hif_lib_init(struct pfe *pfe)
 	/*
 	 * LS1024A ARM Cortex-A9 uses non-coherent DMA: ensure page_pool
 	 * fragments and packet headrooms align to CPU cache-line boundaries.
+	 * Each 4 KiB page holds two 2048-byte fragments without sharing cache
+	 * lines between halves or between skb headroom and the DMA RX buffer.
 	 */
 	BUILD_BUG_ON(PFE_BUF_SIZE > PAGE_SIZE);
 	BUILD_BUG_ON(!IS_ALIGNED(PFE_PKT_HEADROOM, SMP_CACHE_BYTES));
@@ -199,7 +199,6 @@ int pfe_hif_lib_init(struct pfe *pfe)
 	}
 
 	pfe->hif.rx_pool = pool;
-
 	dev_info(pfe->dev, "pfe_hif_lib_init: pkt size %u, rx buffers %u (page_pool)\n",
 		 pfe_pkt_size, HIF_RX_DESC_NT);
 

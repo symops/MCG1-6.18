@@ -1,24 +1,35 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
+ * HIF (Host Interface) DMA descriptor ring + ISR -- ported from the
+ * 3.2.26 vendor tree's pfe_ctrl/pfe_hif.c (kmodules/mspd-c2k/pfe/ in
+ * symops/MCG1-3.2.26). This is the highest-risk file in the whole PFE
+ * port: a fully custom host<->firmware DMA/descriptor protocol with no
+ * mainline equivalent to crib from.
+ *
  * PFE HIF (Host Interface) DMA ring and NAPI RX/TX management for Linux 6.18.
  */
 
+#include <linux/interrupt.h>
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
-#include <linux/interrupt.h>
+#include <linux/etherdevice.h>
 #include <linux/io.h>
+#include <linux/string.h>
 #include <linux/kernel.h>
 #include <linux/netdevice.h>
 #include <linux/rcupdate.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <net/page_pool/helpers.h>
 
 #include "pfe_mod.h"
 #include "pfe_hif.h"
 #include "pfe_hif_lib.h"
+#include "pfe_hw_lib.h"
 
+#define TX_FREE_MAX_COUNT	64
 #define HIF_INT_ALL_MASK	(HIF_INT | HIF_RXPKT_INT | HIF_TXPKT_INT)
 
 static inline u32 hif_active_int_mask(const struct pfe_hif *hif)
@@ -27,7 +38,6 @@ static inline u32 hif_active_int_mask(const struct pfe_hif *hif)
 
 	if (hif->tx_irq_clients)
 		mask |= HIF_TXPKT_INT;
-
 	return mask;
 }
 
@@ -59,7 +69,6 @@ static int pfe_hif_alloc_descr(struct pfe_hif *hif)
 	hif->descr_baseaddr_v = addr;
 	hif->RxRingSize = HIF_RX_DESC_NT;
 	hif->TxRingSize = HIF_TX_DESC_NT;
-
 	return 0;
 }
 
@@ -121,12 +130,29 @@ static void pfe_hif_release_tx_buffers(struct pfe_hif *hif)
 				dma_unmap_single(hif->dev, sw->data, sw->len,
 						 DMA_TO_DEVICE);
 		}
-
 		if (sw->skb)
-			dev_consume_skb_any(sw->skb);
-
+			dev_kfree_skb_any(sw->skb);
 		memset(sw, 0, sizeof(*sw));
 	}
+}
+
+static int pfe_hif_rx_buf_alloc(struct page_pool *pool,
+				struct pfe_hif_rx_buf *buf, bool napi_ctx)
+{
+	struct page *page;
+	dma_addr_t dma;
+
+	page = napi_ctx ? page_pool_dev_alloc_frag(pool, &buf->pkt, PFE_BUF_SIZE)
+			: page_pool_alloc_frag(pool, &buf->pkt, PFE_BUF_SIZE, GFP_KERNEL);
+	if (unlikely(!page || !buf->pkt))
+		return -ENOMEM;
+
+	dma = page_pool_get_dma_addr(page) +
+	      ((unsigned long)buf->pkt - (unsigned long)page_address(page)) +
+	      PFE_PKT_HEADROOM;
+	buf->page = page;
+	buf->dma = dma;
+	return 0;
 }
 
 /*
@@ -155,7 +181,6 @@ static int pfe_hif_init_buffers(struct pfe_hif *hif)
 		rc = pfe_hif_rx_buf_alloc(hif->rx_pool, &hif->rx_buf[i], false);
 		if (rc)
 			goto err;
-
 		writel((u32)hif->rx_buf[i].dma, &desc->data);
 		writel(0, &desc->status);
 		writel(next_addr, &desc->next);
@@ -241,7 +266,6 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 
 		dma_sync_single_for_cpu(hif->dev, rx_buf->dma, len,
 					DMA_FROM_DEVICE);
-
 		pkt_hdr = (struct hif_hdr *)rx_buf->pkt;
 		cid = pkt_hdr->client_id;
 		if (unlikely(cid >= HIF_CLIENTS_MAX ||
@@ -269,7 +293,6 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 
 		client->rx_pkt(client->priv, rx_buf->pkt - PFE_PKT_HEADROOM,
 			       pkt_len, offset, client_ctrl);
-
 		*rx_buf = new_buf;
 		WRITE_ONCE(hif->napi_counters[NAPI_PACKET_COUNT],
 			   READ_ONCE(hif->napi_counters[NAPI_PACKET_COUNT]) + 1);
@@ -295,6 +318,10 @@ program_desc:
 	}
 
 	WRITE_ONCE(hif->RxtocleanIndex, rtc);
+	/* Re-kick RX DMA if it stalled while the ring was temporarily full. */
+	if (rx_processed > 0)
+		hif_rx_dma_start();
+
 	return rx_processed;
 }
 
@@ -315,11 +342,9 @@ int __hif_tx_done_process(struct pfe_hif *hif, int count,
 		memset(batch, 0, sizeof(*batch));
 
 	ttc = hif->Txtoclean;
-
 	while (tx_processed < count) {
 		if (hif->TxAvail == hif->TxRingSize)
 			break;
-
 		desc = hif->TxBase + ttc;
 		ctrl = readl(&desc->ctrl);
 		if (ctrl & BD_CTRL_DESC_EN)
@@ -335,11 +360,9 @@ int __hif_tx_done_process(struct pfe_hif *hif, int count,
 				dma_unmap_single(hif->dev, sw->data, sw->len,
 						 DMA_TO_DEVICE);
 		}
-
 		if (sw->client_id < HIF_CLIENTS_MAX &&
 		    hif->client_tx_pending[sw->client_id])
 			hif->client_tx_pending[sw->client_id]--;
-
 		if (sw->is_last && sw->skb) {
 			if (batch && sw->client_id < HIF_CLIENTS_MAX &&
 			    sw->client_gen == hif->client_gen[sw->client_id]) {
@@ -348,17 +371,16 @@ int __hif_tx_done_process(struct pfe_hif *hif, int count,
 			}
 			dev_consume_skb_any(sw->skb);
 		}
-
 		memset(sw, 0, sizeof(*sw));
-
 		writel(0, &desc->ctrl);
 		writel(0, &desc->status);
-
 		ttc = (ttc + 1) & (hif->TxRingSize - 1);
 		WRITE_ONCE(hif->TxAvail, hif->TxAvail + 1);
 		tx_processed++;
 	}
 
+	if (batch)
+		batch->total_reclaimed = tx_processed;
 	WRITE_ONCE(hif->Txtoclean, ttc);
 	return tx_processed;
 }
@@ -368,18 +390,25 @@ int __hif_tx_done_process(struct pfe_hif *hif, int count,
  * and wake stopped queues. Must be called WITHOUT holding hif->tx_lock or
  * priv->tx_clean_lock. Protected against concurrent client unregistration by
  * RCU read-side critical section paired with synchronize_rcu() on unregister.
+ *
+ * Because all clients share a single HIF TX ring, also notify any client
+ * waiting on tx_irq_clients whenever descriptors were reclaimed in this batch,
+ * so a port whose queue stopped due to another port's burst wakes immediately.
  */
 void pfe_tx_dispatch_batch(struct pfe_hif *hif,
 			   const struct pfe_tx_done_batch *batch)
 {
 	struct pfe *pfe = hif_to_pfe(hif);
+	unsigned long tx_irq_mask = READ_ONCE(hif->tx_irq_clients);
 	int i;
 
 	rcu_read_lock();
 	for (i = 0; i < HIF_CLIENTS_MAX; i++) {
 		struct hif_client_s *client;
+		bool notify_shared_free = batch->total_reclaimed &&
+					  (tx_irq_mask & BIT(i));
 
-		if (!batch->pkts[i])
+		if (!batch->pkts[i] && !notify_shared_free)
 			continue;
 
 		client = READ_ONCE(pfe->hif_client[i]);
@@ -411,7 +440,6 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 
 	if (unlikely(!segs || nr_descs == 0 || client_id >= HIF_CLIENTS_MAX))
 		return -EINVAL;
-
 	if (unlikely(hif->TxAvail < nr_descs))
 		return -EBUSY;
 
@@ -423,7 +451,6 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 	}
 
 	tts = hif->Txtosend;
-
 	for (i = 0; i < nr_descs; i++) {
 		bool last = (i == nr_descs - 1);
 		u32 ctrl = BD_CTRL_DIR | BD_CTRL_DESC_EN | BD_BUF_LEN(segs[i].len);
@@ -459,7 +486,6 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 	/* Make all SG descriptors visible before arming descriptor 0. */
 	wmb();
 	writel(first_ctrl, &first_desc->ctrl);
-
 	/*
 	 * On ARM Cortex-A9 (LS1024A), writel() orders writes before the store
 	 * but not after it; flush descriptor 0 to coherent DRAM before kicking
@@ -470,7 +496,6 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 	WRITE_ONCE(hif->Txtosend, tts);
 	WRITE_ONCE(hif->TxAvail, hif->TxAvail - nr_descs);
 	hif->client_tx_pending[client_id] += nr_descs;
-
 	hif_tx_dma_start();
 
 	return 0;
@@ -521,7 +546,6 @@ void pfe_hif_request_tx_irq(struct pfe_hif *hif, unsigned int client_id)
 	set_bit(client_id, &hif->tx_irq_clients);
 	if (likely(hif->started)) {
 		u32 int_enable = readl_relaxed(HIF_INT_ENABLE);
-
 		/*
 		 * Only unmask HIF_TXPKT_INT immediately if NAPI is idle; when
 		 * NAPI is active, pfe_hif_rx_poll() will apply
@@ -560,7 +584,6 @@ static int pfe_hif_rx_poll(struct napi_struct *napi, int budget)
 		   READ_ONCE(hif->napi_counters[NAPI_POLL_COUNT]) + 1);
 
 	work_done = pfe_hif_rx_process(hif, budget);
-
 	tx_done = hif_tx_done_process(hif, TX_FREE_MAX_COUNT, &tx_batch);
 	pfe_tx_dispatch_batch(hif, &tx_batch);
 
@@ -599,7 +622,6 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 	u32 int_status, int_enable, active;
 
 	(void)irq;
-
 	spin_lock(&hif->irq_lock);
 	int_status = readl_relaxed(HIF_INT_SRC);
 	int_enable = readl_relaxed(HIF_INT_ENABLE);
@@ -633,7 +655,6 @@ int pfe_hif_init(struct pfe *pfe)
 
 	hif->dev = pfe->dev;
 	hif->irq = pfe->irq;
-
 	spin_lock_init(&hif->tx_lock);
 	spin_lock_init(&hif->irq_lock);
 
@@ -647,6 +668,12 @@ int pfe_hif_init(struct pfe *pfe)
 		goto err_free_descr;
 	}
 
+	/*
+	 * HIF's NAPI instance is shared by all future client net_devices
+	 * (GEM0-2), not owned by any single one of them -- needs its own
+	 * carrier net_device. alloc_netdev_dummy() is the current public
+	 * replacement for init_dummy_netdev().
+	 */
 	hif->dummy_dev = alloc_netdev_dummy(0);
 	if (!hif->dummy_dev) {
 		err = -ENOMEM;
@@ -656,7 +683,7 @@ int pfe_hif_init(struct pfe *pfe)
 	netif_napi_add(hif->dummy_dev, &hif->napi, pfe_hif_rx_poll);
 
 	hif_init();
-
+	gpi_enable(HGPI_BASE_ADDR);
 	spin_lock_irqsave(&hif->irq_lock, flags);
 	hif->started = 0;
 	writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_ALL_MASK,
@@ -683,13 +710,11 @@ int pfe_hif_init(struct pfe *pfe)
 	napi_enable(&hif->napi);
 	hif_rx_enable();
 	hif_tx_enable();
-
 	spin_lock_irqsave(&hif->irq_lock, flags);
 	hif->started = 1;
 	writel_relaxed((readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_ALL_MASK) |
 		       hif_active_int_mask(hif), HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
-
 	return 0;
 
 err_free_hif_irq:
@@ -716,11 +741,11 @@ void pfe_hif_exit(struct pfe *pfe)
 		       HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
+	gpi_disable(HGPI_BASE_ADDR);
 	hif_rx_disable();
 	hif_tx_disable();
 	/* Allow any in-flight AXI/AHB DMA bursts on LS1024A to quiesce. */
 	usleep_range(100, 200);
-
 	devm_free_irq(pfe->dev, hif->irq, hif);
 	if (pfe->wol_irq > 0)
 		devm_free_irq(pfe->dev, pfe->wol_irq, hif);

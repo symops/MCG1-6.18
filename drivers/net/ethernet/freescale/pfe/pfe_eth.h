@@ -1,7 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * net_device / MDIO / PHY and TX/RX data-path definitions for PFE GEM0..GEM2
- * (Linux 6.18).
+ * on NXP/Mindspeed LS1024A (Linux 6.18).
+ *
+ * Ported from the 3.2.26 vendor tree's pfe_ctrl/pfe_eth.h, trimmed to match
+ * the centralized HIF-level NAPI architecture:
+ *  - Per-net_device lro/low/high NAPI instances from the 3.2.26 driver are
+ *    dropped in favor of the single shared HIF NAPI poll (struct pfe_hif.napi)
+ *    demultiplexing frames to registered clients.
+ *  - Hardware TSO / per-queue QoS credit accounting remain out of scope;
+ *    all traffic from a GEM port is submitted on PFE_ETH_TXQ (queue 0) with
+ *    scatter-gather DMA and BQL + stop/wake-queue flow control.
  */
 #ifndef _PFE_ETH_H_
 #define _PFE_ETH_H_
@@ -15,6 +24,10 @@
 
 #include "pfe_hif_lib.h"
 
+#define EMAC_TXQ_CNT		16
+#define EMAC_TXQ_DEPTH		HIF_TX_DESC_NT
+#define EMAC_RXQ_CNT		3
+#define EMAC_RXQ_DEPTH		HIF_RX_DESC_NT
 #define PFE_GEM_MAX		3
 #define EMAC_MDIO_TIMEOUT	1000
 
@@ -32,6 +45,13 @@ struct pfe_eth_priv_s {
 	struct pfe *pfe;
 	struct hif_client_s client;
 
+	/*
+	 * TMU TX queue numbers this GEM's traffic is scheduled on: TMU queues
+	 * 0-5 are reserved for PFE-internal traffic classes in the vendor
+	 * design; each GEM gets a low/high priority pair starting at 6.
+	 */
+	int low_tmuQ;
+	int high_tmuQ;
 	struct net_device *dev;
 	struct device_node *of_node;
 	unsigned int id;
@@ -44,13 +64,13 @@ struct pfe_eth_priv_s {
 
 	void __iomem *EMAC_baseaddr;
 	void __iomem *GPI_baseaddr;
-
-	struct phy_device *phydev;
 	phy_interface_t phy_mode;
+	struct phy_device *phydev;
 	int oldspeed;
 	int oldduplex;
 	int oldlink;
 
+	/* Shared across all GEMs on this PFE (wired through GEM0/EMAC1). */
 	struct mii_bus *mii_bus;
 	struct pfe_eth_sw_stats sw_stats;
 };
