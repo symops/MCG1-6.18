@@ -187,6 +187,7 @@ static inline void pfe_hif_buf_free(struct device *dev, void *pkt)
 
 /* Map the packet area for the HIF to write into; store the bus address in
  * the headroom slot so unmap/reuse helpers do not require a separate copy.
+ * Returns DMA_MAPPING_ERROR on failure (check with dma_mapping_error()).
  */
 static inline dma_addr_t pfe_hif_buf_map(struct device *dev, void *pkt)
 {
@@ -194,7 +195,7 @@ static inline dma_addr_t pfe_hif_buf_map(struct device *dev, void *pkt)
 
 	if (dma_mapping_error(dev, dma)) {
 		*(dma_addr_t *)(pkt - PFE_PKT_HEADROOM) = DMA_MAPPING_ERROR;
-		return 0;
+		return DMA_MAPPING_ERROR;
 	}
 
 	*(dma_addr_t *)(pkt - PFE_PKT_HEADROOM) = dma;
@@ -223,6 +224,7 @@ static inline void pfe_hif_buf_unmap(struct device *dev, void *pkt)
  * buffers are in flight between HIF dequeue and build_skb().
  */
 void *pfe_hif_spare_buf_get(void);
+/* Caller must ensure buf has no active DMA mapping (DMA_MAPPING_ERROR). */
 void pfe_hif_spare_buf_put(void *buf);
 
 int pfe_hif_lib_init(struct pfe *pfe);

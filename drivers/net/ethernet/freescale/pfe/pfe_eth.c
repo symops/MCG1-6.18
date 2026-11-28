@@ -469,6 +469,9 @@ static void pfe_phy_exit(struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 
+	if (!priv->phydev)
+		return;
+
 	phy_disconnect(priv->phydev);
 	priv->phydev = NULL;
 }
@@ -621,7 +624,7 @@ static void pfe_eth_rx_drain(struct pfe_eth_priv_s *priv, unsigned int qno)
 			net_warn_ratelimited("%s: dropping unsupported multi-descriptor packet (ctrl=%#x)\n",
 					      dev->name, desc_ctrl);
 			pfe_hif_spare_buf_put(buf_addr + PFE_PKT_HEADROOM);
-			dev->stats.rx_dropped++;
+			dev_core_stats_rx_dropped_inc(dev);
 			continue;
 		}
 
@@ -630,7 +633,7 @@ static void pfe_eth_rx_drain(struct pfe_eth_priv_s *priv, unsigned int qno)
 			net_warn_ratelimited("%s: dropping invalid rx length=%d offset=%d\n",
 					      dev->name, length, offset);
 			pfe_hif_spare_buf_put(buf_addr + PFE_PKT_HEADROOM);
-			dev->stats.rx_dropped++;
+			dev_core_stats_rx_dropped_inc(dev);
 			continue;
 		}
 
@@ -642,7 +645,7 @@ static void pfe_eth_rx_drain(struct pfe_eth_priv_s *priv, unsigned int qno)
 		skb = build_skb(buf_addr, PFE_BUF_SIZE);
 		if (!skb) {
 			pfe_hif_spare_buf_put(buf_addr + PFE_PKT_HEADROOM);
-			dev->stats.rx_dropped++;
+			dev_core_stats_rx_dropped_inc(dev);
 			continue;
 		}
 
@@ -716,7 +719,8 @@ static void __pfe_eth_tx_post_xmit(struct pfe_eth_priv_s *priv, int reap_count,
 	lockdep_assert_held(&priv->tx_clean_lock);
 
 	__pfe_eth_reap_txq(priv, PFE_ETH_TXQ, reap_count);
-	if (force_stop || unlikely(hif_lib_tx_avail(&priv->client, PFE_ETH_TXQ) < stop_thres))
+	if (unlikely(hif_lib_tx_avail(&priv->client, PFE_ETH_TXQ) < stop_thres) ||
+	    (force_stop && hif_lib_tx_avail(&priv->client, PFE_ETH_TXQ) < wake_thres))
 		__pfe_eth_stop_txq_locked(priv, wake_thres);
 	else
 		__pfe_eth_maybe_wake_txq(priv, PFE_ETH_TXQ);
@@ -755,11 +759,14 @@ static void __pfe_eth_tx_post_xmit(struct pfe_eth_priv_s *priv, int reap_count,
 static void pfe_eth_class_register_port(struct pfe_eth_priv_s *priv)
 {
 	unsigned long base = priv->pfe->class_phy_port_dmem + PFE_GEM0_ID * PHY_PORT_STRUCT_SIZE;
+	u8 mac_padded[8] = { 0 };
 	int id;
+
+	memcpy(mac_padded, priv->dev->dev_addr, ETH_ALEN);
 
 	for (id = CLASS0_ID; id <= CLASS_MAX_ID; id++) {
 		pe_dmem_write(id, PFE_GEM0_ID, base + PHY_PORT_ITF_INDEX_OFF, 1);
-		pe_dmem_memcpy_to32(id, base + PHY_PORT_MAC_ADDR_OFF, priv->dev->dev_addr, ETH_ALEN);
+		pe_dmem_memcpy_to32(id, base + PHY_PORT_MAC_ADDR_OFF, mac_padded, sizeof(mac_padded));
 	}
 }
 
@@ -923,7 +930,7 @@ static void pfe_eth_unmap_frag_segs(struct device *dma_dev,
 	unsigned int i;
 
 	for (i = 0; i < count; i++) {
-		if (segs[i].dma)
+		if (!dma_mapping_error(dma_dev, segs[i].dma))
 			dma_unmap_page(dma_dev, segs[i].dma, segs[i].len,
 				       DMA_TO_DEVICE);
 	}
@@ -990,7 +997,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 			priv->sw_stats.tx_sg_linearized++;
 			if (skb_linearize(skb)) {
 				dev_kfree_skb_any(skb);
-				dev->stats.tx_dropped++;
+				dev_core_stats_tx_dropped_inc(dev);
 				return NETDEV_TX_OK;
 			}
 		}
@@ -1006,20 +1013,20 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 	if (skb_headlen(skb) < min_t(unsigned int, pkt_len, PFE_TX_MIN_HEADLEN) &&
 	    !pskb_may_pull(skb, min_t(unsigned int, pkt_len, PFE_TX_MIN_HEADLEN))) {
 		dev_kfree_skb_any(skb);
-		dev->stats.tx_dropped++;
+		dev_core_stats_tx_dropped_inc(dev);
 		return NETDEV_TX_OK;
 	}
 
 	/* Ensure writable headroom for struct hif_hdr prepended in place. */
 	if (unlikely(skb_cow_head(skb, sizeof(struct hif_hdr)) < 0)) {
 		dev_kfree_skb_any(skb);
-		dev->stats.tx_dropped++;
+		dev_core_stats_tx_dropped_inc(dev);
 		return NETDEV_TX_OK;
 	}
 
 	if (unlikely(sizeof(struct hif_hdr) + skb_headlen(skb) > PFE_HIF_MAX_BD_LEN)) {
 		dev_kfree_skb_any(skb);
-		dev->stats.tx_dropped++;
+		dev_core_stats_tx_dropped_inc(dev);
 		return NETDEV_TX_OK;
 	}
 
@@ -1040,7 +1047,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 					pfe_eth_unmap_frag_segs(dma_dev, frag_segs,
 								nr_frag_segs);
 					dev_kfree_skb_any(skb);
-					dev->stats.tx_dropped++;
+					dev_core_stats_tx_dropped_inc(dev);
 					return NETDEV_TX_OK;
 				}
 
@@ -1052,7 +1059,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 					pfe_eth_unmap_frag_segs(dma_dev, frag_segs,
 								nr_frag_segs);
 					dev_kfree_skb_any(skb);
-					dev->stats.tx_dropped++;
+					dev_core_stats_tx_dropped_inc(dev);
 					return NETDEV_TX_OK;
 				}
 
@@ -1086,10 +1093,9 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 			return NETDEV_TX_BUSY;
 		}
 		dev_kfree_skb_any(skb);
-		dev->stats.tx_dropped++;
+		dev_core_stats_tx_dropped_inc(dev);
 		return NETDEV_TX_OK;
 	}
-
 
 	dev_sw_netstats_tx_add(dev, 1, pkt_len);
 	if (nr_frag_segs) {
@@ -1112,12 +1118,13 @@ static void pfe_eth_tx_timeout(struct net_device *dev, unsigned int txqueue)
 	struct hif_client_tx_queue *q = &priv->client.tx_q[PFE_ETH_TXQ];
 	struct hif_tx_queue *hq = &hif->client[priv->client.id].tx_q[PFE_ETH_TXQ];
 	u32 ttc = READ_ONCE(hif->Txtoclean);
+	u32 bd_ctrl = (hif->TxBase && ttc < hif->TxRingSize) ?
+		      READ_ONCE(hif->TxBase[ttc].ctrl) : 0;
 
 	priv->sw_stats.tx_timeouts++;
 	netdev_warn(dev, "TX timeout (q=%u pending=%u r=%u w=%u ack=%u | hif avail=%u send=%u clean=%u bd_ctrl=%#x)\n",
 		    txqueue, q->tx_pending, q->read_idx, q->write_idx, hq->ack_idx,
-		    READ_ONCE(hif->TxAvail), READ_ONCE(hif->Txtosend), ttc,
-		    READ_ONCE(hif->TxBase[ttc].ctrl));
+		    READ_ONCE(hif->TxAvail), READ_ONCE(hif->Txtosend), ttc, bd_ctrl);
 
 	pfe_eth_flush_txq(priv, PFE_ETH_TXQ, EMAC_TXQ_DEPTH);
 	hif_tx_dma_start();
@@ -1165,9 +1172,12 @@ static void pfe_eth_set_multi(struct net_device *dev)
 	MAC_ADDR hash_addr;
 	MAC_ADDR spec_addr;
 	MAC_ADDR zero_addr = { .bottom = 0, .top = 0 };
+	unsigned long flags;
 	int programmed_uc = 0;
 	int uc_count = 0;
 	int result, slot;
+
+	spin_lock_irqsave(&priv->lock, flags);
 
 	if (dev->flags & IFF_PROMISC)
 		gemac_enable_copy_all(priv->EMAC_baseaddr);
@@ -1242,16 +1252,24 @@ static void pfe_eth_set_multi(struct net_device *dev)
 		gemac_enable_unicast(priv->EMAC_baseaddr);
 	else
 		gemac_disable_unicast(priv->EMAC_baseaddr);
+
+	spin_unlock_irqrestore(&priv->lock, flags);
 }
 
 static int pfe_eth_set_features(struct net_device *dev, netdev_features_t features)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
+	unsigned long flags;
 
+	if (!netif_running(dev))
+		return 0;
+
+	spin_lock_irqsave(&priv->lock, flags);
 	if (features & NETIF_F_RXCSUM)
 		gemac_enable_rx_checksum_offload(priv->EMAC_baseaddr);
 	else
 		gemac_disable_rx_checksum_offload(priv->EMAC_baseaddr);
+	spin_unlock_irqrestore(&priv->lock, flags);
 
 	return 0;
 }
@@ -1259,6 +1277,7 @@ static int pfe_eth_set_features(struct net_device *dev, netdev_features_t featur
 static int pfe_eth_set_mac_address(struct net_device *dev, void *p)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
+	unsigned long flags;
 	MAC_ADDR addr;
 	int rc;
 
@@ -1269,7 +1288,9 @@ static int pfe_eth_set_mac_address(struct net_device *dev, void *p)
 	if (netif_running(dev)) {
 		addr.bottom = get_unaligned_le32(dev->dev_addr);
 		addr.top = get_unaligned_le16(dev->dev_addr + 4);
+		spin_lock_irqsave(&priv->lock, flags);
 		gemac_set_laddrN(priv->EMAC_baseaddr, &addr, 1);
+		spin_unlock_irqrestore(&priv->lock, flags);
 		pfe_eth_class_register_port(priv);
 	}
 
@@ -1343,12 +1364,12 @@ static void pfe_ethtool_get_stats(struct net_device *dev,
 	data[i++] = hif_lib_tx_avail(&priv->client, PFE_ETH_TXQ);
 	data[i++] = READ_ONCE(hif->TxAvail);
 	data[i++] = READ_ONCE(hif->tx_irq_count);
-	data[i++] = hif->napi_counters[NAPI_SCHED_COUNT];
-	data[i++] = hif->napi_counters[NAPI_POLL_COUNT];
-	data[i++] = hif->napi_counters[NAPI_PACKET_COUNT];
-	data[i++] = hif->napi_counters[NAPI_DESC_COUNT];
-	data[i++] = hif->napi_counters[NAPI_FULL_BUDGET_COUNT];
-	data[i++] = hif->napi_counters[NAPI_CLIENT_FULL_COUNT];
+	data[i++] = READ_ONCE(hif->napi_counters[NAPI_SCHED_COUNT]);
+	data[i++] = READ_ONCE(hif->napi_counters[NAPI_POLL_COUNT]);
+	data[i++] = READ_ONCE(hif->napi_counters[NAPI_PACKET_COUNT]);
+	data[i++] = READ_ONCE(hif->napi_counters[NAPI_DESC_COUNT]);
+	data[i++] = READ_ONCE(hif->napi_counters[NAPI_FULL_BUDGET_COUNT]);
+	data[i++] = READ_ONCE(hif->napi_counters[NAPI_CLIENT_FULL_COUNT]);
 }
 
 /*
@@ -1410,6 +1431,8 @@ static void pfe_parse_mac_str(const char *str)
 {
 	char buf[18];
 	char *p = buf, *tok;
+
+	pfe_boot_mac_addr_valid = false;
 
 	if (!str || !*str)
 		return;

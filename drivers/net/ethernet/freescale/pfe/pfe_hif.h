@@ -93,10 +93,10 @@ struct hif_client {
  * engine, must match its expected layout exactly.
  */
 struct hif_desc {
-	volatile u32 ctrl;
-	volatile u32 status;
-	volatile u32 data;
-	volatile u32 next;
+	u32 ctrl;
+	u32 status;
+	u32 data;
+	u32 next;
 };
 
 enum pfe_tx_map_type {
@@ -161,6 +161,7 @@ struct hif_tso_hdr {
  */
 struct pfe_hif {
 	struct hif_client client[HIF_CLIENTS_MAX];
+	unsigned long client_status;
 	struct hif_shm *shm;
 	int irq;
 

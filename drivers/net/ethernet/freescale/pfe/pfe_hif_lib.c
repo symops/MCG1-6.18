@@ -98,24 +98,33 @@ void *pfe_hif_spare_buf_get(void)
 void pfe_hif_spare_buf_put(void *buf)
 {
 	unsigned long flags;
+	bool overflow = false;
 
 	if (unlikely(!buf))
 		return;
+
+	WARN_ON_ONCE(pfe_hif_buf_dma(buf) != DMA_MAPPING_ERROR);
 
 	spin_lock_irqsave(&ghif_spare_buf_lock, flags);
 
 	if (ghif_spare_buf_count < HIF_RX_DESC_NT)
 		ghif_spare_buf[ghif_spare_buf_count++] = buf;
 	else
-		pfe_hif_buf_free(NULL, buf);
+		overflow = true;
 
 	spin_unlock_irqrestore(&ghif_spare_buf_lock, flags);
+
+	if (overflow)
+		pfe_hif_buf_free(NULL, buf);
 }
 
 static void pfe_hif_shm_clean(struct device *dev, struct hif_shm *hif_shm)
 {
 	int i;
 	void *pkt;
+
+	if (!hif_shm)
+		return;
 
 	for (i = 0; i < hif_shm->rx_buf_pool_cnt; i++) {
 		pkt = (void *)hif_shm->rx_buf_pool[i];
@@ -287,6 +296,8 @@ int hif_lib_client_register(struct hif_client_s *client)
 		return -EINVAL;
 
 	hif_shm = client->pfe->hif.shm;
+	if (!hif_shm)
+		return -ENODEV;
 
 	rc = hif_lib_client_init_rx_buffers(client, client->rx_qsize);
 	if (rc)
@@ -470,8 +481,8 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 		return rc;
 	}
 
-	queue->write_idx = (widx + nr_descs) & (queue->size - 1);
-	queue->tx_pending += nr_descs;
+	WRITE_ONCE(queue->write_idx, (widx + nr_descs) & (queue->size - 1));
+	WRITE_ONCE(queue->tx_pending, queue->tx_pending + nr_descs);
 	queue->jiffies_last_packet = jiffies;
 
 	spin_unlock_bh(&hif->tx_lock);
@@ -518,8 +529,8 @@ void *hif_lib_tx_get_next_complete(struct hif_client_s *client, int qno,
 
 	data = desc->data;
 	desc->data = NULL;
-	queue->read_idx = (queue->read_idx + 1) & (queue->size - 1);
-	queue->tx_pending--;
+	WRITE_ONCE(queue->read_idx, (queue->read_idx + 1) & (queue->size - 1));
+	WRITE_ONCE(queue->tx_pending, queue->tx_pending - 1);
 	*flags = CL_DESC_GET_FLAGS(q_ctrl);
 
 	spin_unlock_bh(&hif->tx_lock);
@@ -534,6 +545,9 @@ void *hif_lib_receive_pkt(struct hif_client_s *client, int qno, int *len, int *o
 	struct rx_queue_desc *desc;
 	void *pkt = NULL;
 	u32 ctrl, desc_len;
+
+	if (priv_data)
+		*priv_data = NULL;
 
 	if (unlikely(!client || qno < 0 || qno >= client->rx_qn))
 		return NULL;
@@ -562,7 +576,7 @@ again:
 		desc->data = NULL;
 		smp_wmb();
 		WRITE_ONCE(desc->ctrl, CL_DESC_BUF_LEN(pfe_pkt_size) | CL_DESC_OWN);
-		queue->read_idx = (queue->read_idx + 1) & (queue->size - 1);
+		WRITE_ONCE(queue->read_idx, (queue->read_idx + 1) & (queue->size - 1));
 		goto again;
 	}
 
@@ -579,18 +593,18 @@ again:
 			desc->data = NULL;
 			smp_wmb();
 			WRITE_ONCE(desc->ctrl, CL_DESC_BUF_LEN(pfe_pkt_size) | CL_DESC_OWN);
-			queue->read_idx = (queue->read_idx + 1) & (queue->size - 1);
+			WRITE_ONCE(queue->read_idx, (queue->read_idx + 1) & (queue->size - 1));
 			goto again;
 		}
 
 		if (size) {
 			*len = desc_len - PFE_PKT_HEADER_SZ - size;
 			*ofst = pfe_pkt_headroom + PFE_PKT_HEADER_SZ + size;
-			*priv_data = desc->data + PFE_PKT_HEADER_SZ;
+			if (priv_data)
+				*priv_data = desc->data + PFE_PKT_HEADER_SZ;
 		} else {
 			*len = desc_len - PFE_PKT_HEADER_SZ;
 			*ofst = pfe_pkt_headroom + PFE_PKT_HEADER_SZ;
-			*priv_data = NULL;
 		}
 	} else {
 		*len = desc_len;
@@ -601,7 +615,7 @@ again:
 	smp_wmb();
 
 	WRITE_ONCE(desc->ctrl, CL_DESC_BUF_LEN(pfe_pkt_size) | CL_DESC_OWN);
-	queue->read_idx = (queue->read_idx + 1) & (queue->size - 1);
+	WRITE_ONCE(queue->read_idx, (queue->read_idx + 1) & (queue->size - 1));
 
 	return pkt;
 }
