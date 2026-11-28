@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * PFE HIF (Host Interface) DMA ring and NAPI rx/tx management.
- * Ported from LS1024A vendor PFE driver (3.2.26) to Linux 6.18.
+ * PFE HIF (Host Interface) DMA ring and NAPI RX/TX management for Linux 6.18.
  */
 
 #include <linux/bitops.h>
@@ -10,6 +9,7 @@
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/netdevice.h>
+#include <linux/rcupdate.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -20,15 +20,18 @@
 
 #define HIF_INT_MASK	(HIF_INT | HIF_RXPKT_INT | HIF_TXPKT_INT)
 
+static inline struct pfe *hif_to_pfe(struct pfe_hif *hif)
+{
+	return container_of(hif, struct pfe, hif);
+}
+
 static int pfe_hif_alloc_descr(struct pfe_hif *hif)
 {
-	void *addr;
+	size_t size = (HIF_RX_DESC_NT + HIF_TX_DESC_NT) * sizeof(struct hif_desc);
 	dma_addr_t dma_addr;
+	void *addr;
 
-	addr = dma_alloc_coherent(hif->dev,
-				  HIF_RX_DESC_NT * sizeof(struct hif_desc) +
-				  HIF_TX_DESC_NT * sizeof(struct hif_desc),
-				  &dma_addr, GFP_KERNEL);
+	addr = dma_alloc_coherent(hif->dev, size, &dma_addr, GFP_KERNEL);
 	if (!addr) {
 		dev_err(hif->dev, "%s: failed to allocate buffer descriptors\n", __func__);
 		return -ENOMEM;
@@ -37,10 +40,7 @@ static int pfe_hif_alloc_descr(struct pfe_hif *hif)
 	if (unlikely(upper_32_bits(dma_addr))) {
 		dev_err(hif->dev, "%s: descriptor ring DMA address %pad exceeds 32 bits\n",
 			__func__, &dma_addr);
-		dma_free_coherent(hif->dev,
-				  HIF_RX_DESC_NT * sizeof(struct hif_desc) +
-				  HIF_TX_DESC_NT * sizeof(struct hif_desc),
-				  addr, dma_addr);
+		dma_free_coherent(hif->dev, size, addr, dma_addr);
 		return -EIO;
 	}
 
@@ -58,8 +58,7 @@ static void pfe_hif_free_descr(struct pfe_hif *hif)
 		return;
 
 	dma_free_coherent(hif->dev,
-			  hif->RxRingSize * sizeof(struct hif_desc) +
-			  hif->TxRingSize * sizeof(struct hif_desc),
+			  (hif->RxRingSize + hif->TxRingSize) * sizeof(struct hif_desc),
 			  hif->descr_baseaddr_v, hif->descr_baseaddr_p);
 	hif->descr_baseaddr_v = NULL;
 	hif->descr_baseaddr_p = 0;
@@ -67,56 +66,24 @@ static void pfe_hif_free_descr(struct pfe_hif *hif)
 	hif->TxBase = NULL;
 }
 
-void pfe_hif_desc_dump(struct pfe_hif *hif)
-{
-	struct hif_desc *desc;
-	u32 desc_p;
-	int i;
-
-	if (!hif->RxBase || !hif->TxBase)
-		return;
-
-	desc = hif->RxBase;
-	desc_p = (u32)hif->descr_baseaddr_p;
-	dev_info(hif->dev, "HIF Rx desc base %p physical %#x\n", desc, desc_p);
-	for (i = 0; i < hif->RxRingSize; i++, desc++) {
-		dev_info(hif->dev, "rx[%d]: status=%08x ctrl=%08x data=%08x next=%08x\n",
-			 i, readl(&desc->status), readl(&desc->ctrl),
-			 readl(&desc->data), readl(&desc->next));
-	}
-
-	desc = hif->TxBase;
-	desc_p = (u32)(hif->descr_baseaddr_p +
-		       hif->RxRingSize * sizeof(struct hif_desc));
-	dev_info(hif->dev, "HIF Tx desc base %p physical %#x\n", desc, desc_p);
-	for (i = 0; i < hif->TxRingSize; i++, desc++) {
-		dev_info(hif->dev, "tx[%d]: status=%08x ctrl=%08x data=%08x next=%08x\n",
-			 i, readl(&desc->status), readl(&desc->ctrl),
-			 readl(&desc->data), readl(&desc->next));
-	}
-}
-
 /*
- * Release RX buffers still held in the HIF ring and unmap any active
- * DMA mappings. Must be called only after DMA and interrupts are stopped.
+ * Return RX page_pool buffers still held in the HIF ring.
+ * Must be called only after DMA and interrupts are stopped.
  */
 static void pfe_hif_release_buffers(struct pfe_hif *hif)
 {
-	struct hif_desc *desc;
-	void *buf;
 	int i;
 
 	if (!hif->RxBase)
 		return;
 
 	for (i = 0; i < hif->RxRingSize; i++) {
-		desc = hif->RxBase + i;
-		buf = hif->rx_buf_addr[i];
-		if (buf) {
-			pfe_hif_buf_unmap(hif->dev, buf);
-			pfe_hif_buf_free(hif->dev, buf);
-			hif->rx_buf_addr[i] = NULL;
-		}
+		struct hif_desc *desc = hif->RxBase + i;
+
+		if (hif->rx_pool && hif->rx_buf[i].page)
+			page_pool_put_full_page(hif->rx_pool,
+						hif->rx_buf[i].page, false);
+		memset(&hif->rx_buf[i], 0, sizeof(hif->rx_buf[i]));
 		writel(0, &desc->data);
 		writel(0, &desc->status);
 		writel(0, &desc->ctrl);
@@ -124,48 +91,68 @@ static void pfe_hif_release_buffers(struct pfe_hif *hif)
 }
 
 /*
- * Initialize RX and TX descriptor rings from pre-allocated shared-memory
- * RX buffers and program HIF BDP base registers.
+ * Unmap any remaining TX DMA mappings and free skbs on teardown.
+ * Must be called only after TX DMA and interrupts are stopped.
+ */
+static void pfe_hif_release_tx_buffers(struct pfe_hif *hif)
+{
+	int i;
+
+	for (i = 0; i < hif->TxRingSize; i++) {
+		struct hif_desc_sw *sw = &hif->tx_sw_queue[i];
+
+		if (sw->map_type != PFE_TX_MAP_NONE &&
+		    !dma_mapping_error(hif->dev, sw->data)) {
+			if (sw->map_type == PFE_TX_MAP_PAGE)
+				dma_unmap_page(hif->dev, sw->data, sw->len,
+					       DMA_TO_DEVICE);
+			else
+				dma_unmap_single(hif->dev, sw->data, sw->len,
+						 DMA_TO_DEVICE);
+		}
+
+		if (sw->skb)
+			dev_consume_skb_any(sw->skb);
+
+		memset(sw, 0, sizeof(*sw));
+	}
+}
+
+/*
+ * Populate the HIF RX ring directly from page_pool and initialize the TX ring.
  */
 static int pfe_hif_init_buffers(struct pfe_hif *hif)
 {
-	struct hif_shm *shm = hif->shm;
 	struct hif_desc *desc, *first_desc_p;
-	dma_addr_t dma;
-	void *buf;
-	int i;
+	int i, rc;
 
-	if (!shm || shm->rx_buf_pool_cnt < hif->RxRingSize)
-		return -ENOMEM;
+	if (!hif->rx_pool)
+		return -ENODEV;
 
 	hif->RxBase = hif->descr_baseaddr_v;
 	memset(hif->RxBase, 0, hif->RxRingSize * sizeof(struct hif_desc));
+	memset(hif->rx_buf, 0, sizeof(hif->rx_buf));
 
 	first_desc_p = (struct hif_desc *)(uintptr_t)hif->descr_baseaddr_p;
 
 	for (i = 0; i < hif->RxRingSize; i++) {
+		u32 next_addr = (i == hif->RxRingSize - 1) ?
+				(u32)(uintptr_t)first_desc_p :
+				(u32)(uintptr_t)(first_desc_p + i + 1);
+
 		desc = hif->RxBase + i;
-		buf = (void *)shm->rx_buf_pool[i];
-		if (!buf)
+		rc = pfe_hif_rx_buf_alloc(hif->rx_pool, &hif->rx_buf[i], false);
+		if (rc)
 			goto err;
 
-		dma = pfe_hif_buf_map(hif->dev, buf);
-		if (dma_mapping_error(hif->dev, dma))
-			goto err;
-
-		shm->rx_buf_pool[i] = NULL;
-		hif->rx_buf_addr[i] = buf;
-
-		writel((u32)dma, &desc->data);
+		writel((u32)hif->rx_buf[i].dma, &desc->data);
 		writel(0, &desc->status);
+		writel(next_addr, &desc->next);
 		wmb();
 		writel(BD_CTRL_PKT_INT_EN | BD_CTRL_LIFM | BD_CTRL_DIR |
 		       BD_CTRL_DESC_EN | BD_BUF_LEN(pfe_pkt_size), &desc->ctrl);
-		writel((u32)(uintptr_t)(first_desc_p + i + 1), &desc->next);
 	}
 
-	/* Close the RX descriptor ring loop back to descriptor 0. */
-	writel((u32)(uintptr_t)first_desc_p, &hif->RxBase[hif->RxRingSize - 1].next);
 	WRITE_ONCE(hif->RxtocleanIndex, 0);
 	writel((u32)(uintptr_t)first_desc_p, HIF_RX_BDP_ADDR);
 
@@ -176,14 +163,16 @@ static int pfe_hif_init_buffers(struct pfe_hif *hif)
 	memset(hif->tx_sw_queue, 0, sizeof(hif->tx_sw_queue));
 
 	for (i = 0; i < hif->TxRingSize; i++) {
+		u32 next_addr = (i == hif->TxRingSize - 1) ?
+				(u32)(uintptr_t)first_desc_p :
+				(u32)(uintptr_t)(first_desc_p + i + 1);
+
 		desc = hif->TxBase + i;
-		writel((u32)(uintptr_t)(first_desc_p + i + 1), &desc->next);
+		writel(next_addr, &desc->next);
 		writel(0, &desc->ctrl);
 		writel(0, &desc->status);
 	}
 
-	/* Close the TX descriptor ring loop back to descriptor 0. */
-	writel((u32)(uintptr_t)first_desc_p, &hif->TxBase[hif->TxRingSize - 1].next);
 	WRITE_ONCE(hif->TxAvail, hif->TxRingSize);
 	WRITE_ONCE(hif->Txtosend, 0);
 	WRITE_ONCE(hif->Txtoclean, 0);
@@ -193,86 +182,29 @@ static int pfe_hif_init_buffers(struct pfe_hif *hif)
 
 err:
 	pfe_hif_release_buffers(hif);
-	return -ENOMEM;
-}
-
-static void *pfe_hif_rx_alloc_replacement(struct device *dev)
-{
-	void *buf = pfe_hif_spare_buf_get();
-
-	if (!buf)
-		buf = pfe_hif_buf_alloc(dev);
-
-	return buf;
+	return rc;
 }
 
 /*
- * Enqueue a received packet buffer into the client RX queue and return a
- * replacement buffer for the HIF RX descriptor ring, or NULL if the client
- * queue is full or no replacement buffer could be allocated/mapped.
+ * Process completed RX descriptors up to @budget and deliver frames directly
+ * to the registered client's rx_pkt callback in NAPI softirq context.
  */
-static void *client_put_rxpacket(struct hif_rx_queue *queue,
-				 void *pkt, u32 len, u32 flags, u32 client_ctrl,
-				 struct device *dev)
+static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 {
-	struct rx_queue_desc *desc;
-	void *free_pkt;
-	dma_addr_t dma;
-	u32 widx;
-
-	if (!queue->base || !queue->size)
-		return NULL;
-
-	widx = queue->write_idx;
-	desc = queue->base + widx;
-
-	/* CL_DESC_OWN set = HIF owns the slot; clear = client has not consumed it yet. */
-	if (!(READ_ONCE(desc->ctrl) & CL_DESC_OWN))
-		return NULL;
-
-	free_pkt = pfe_hif_rx_alloc_replacement(dev);
-	if (!free_pkt)
-		return NULL;
-
-	dma = pfe_hif_buf_map(dev, free_pkt);
-	if (dma_mapping_error(dev, dma)) {
-		pfe_hif_spare_buf_put(free_pkt);
-		return NULL;
-	}
-
-	desc->data = pkt;
-	desc->client_ctrl = client_ctrl;
-	/* Pairs with smp_rmb() in hif_lib_receive_pkt(). */
-	smp_wmb();
-	WRITE_ONCE(desc->ctrl, CL_DESC_BUF_LEN(len) | flags);
-	WRITE_ONCE(queue->write_idx, (widx + 1) & (queue->size - 1));
-
-	return free_pkt;
-}
-
-/*
- * Process completed RX descriptors from the HIF ring up to @budget.
- * Records client queues needing EVENT_RX_PKT_IND in @rx_ind so the caller
- * can indicate clients after releasing hif->lock.
- * Caller must hold hif->lock (may be temporarily dropped on client-full retry).
- */
-static int pfe_hif_rx_process(struct pfe_hif *hif, int budget,
-			      u16 rx_ind[HIF_CLIENTS_MAX])
-{
+	struct pfe *pfe = hif_to_pfe(hif);
+	struct pfe_hif_rx_buf new_buf, *rx_buf;
+	struct hif_client_s *client;
 	struct hif_desc *desc;
 	struct hif_hdr *pkt_hdr;
-	struct hif_rx_queue *queue;
-	void *pkt_hdr_ptr, *free_buf;
-	dma_addr_t dma;
 	u32 ctrl, client_ctrl;
 	int rtc, len, rx_processed = 0;
-	int i, q;
-	bool retried_full;
 
 	rtc = hif->RxtocleanIndex;
 
 	while (rx_processed < budget) {
-		u8 cid, qno;
+		unsigned int pkt_len, offset;
+		u16 priv_sz;
+		u8 cid;
 
 		desc = hif->RxBase + rtc;
 		ctrl = readl(&desc->ctrl);
@@ -280,105 +212,63 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget,
 			break;
 
 		len = BD_BUF_LEN(ctrl);
-		pkt_hdr_ptr = hif->rx_buf_addr[rtc];
+		rx_buf = &hif->rx_buf[rtc];
 
-		if (unlikely(!pkt_hdr_ptr)) {
-			free_buf = pfe_hif_rx_alloc_replacement(hif->dev);
-			if (!free_buf)
+		if (unlikely(!rx_buf->pkt)) {
+			if (pfe_hif_rx_buf_alloc(hif->rx_pool, rx_buf, true))
 				break;
-			goto rearm_desc;
+			goto program_desc;
 		}
 
-		/* Unmap before CPU reads header/payload so cache is invalidated. */
-		pfe_hif_buf_unmap(hif->dev, pkt_hdr_ptr);
+		if (likely(len > 0))
+			dma_sync_single_for_cpu(hif->dev, rx_buf->dma,
+						min_t(unsigned int, len, pfe_pkt_size),
+						DMA_FROM_DEVICE);
 
-		if (unlikely(len < sizeof(*pkt_hdr))) {
-			free_buf = pkt_hdr_ptr;
+		if (unlikely(!(ctrl & BD_CTRL_LIFM) || len < sizeof(*pkt_hdr)))
 			goto drop_rearm;
-		}
 
-		pkt_hdr = (struct hif_hdr *)pkt_hdr_ptr;
+		pkt_hdr = (struct hif_hdr *)rx_buf->pkt;
 		cid = pkt_hdr->client_id;
-		qno = pkt_hdr->qNo;
-
 		if (unlikely(cid >= HIF_CLIENTS_MAX ||
-			     qno >= hif->client[cid].rx_qn ||
-			     !test_bit(cid, &hif->client_status))) {
-			free_buf = pkt_hdr_ptr;
+			     !test_bit(cid, &hif->client_active)))
 			goto drop_rearm;
-		}
+
+		client = READ_ONCE(pfe->hif_client[cid]);
+		if (unlikely(!client || !client->rx_pkt))
+			goto drop_rearm;
 
 		client_ctrl = ((u32)pkt_hdr->client_ctrl1 << 16) | pkt_hdr->client_ctrl;
-		retried_full = false;
-
-retry_put:
-		queue = &hif->client[cid].rx_q[qno];
-		free_buf = client_put_rxpacket(queue, pkt_hdr_ptr, len,
-					       CL_DESC_FIRST | CL_DESC_LAST,
-					       client_ctrl, hif->dev);
-		if (!free_buf) {
-			if (!retried_full) {
-				retried_full = true;
-				WRITE_ONCE(hif->napi_counters[NAPI_CLIENT_FULL_COUNT],
-					   READ_ONCE(hif->napi_counters[NAPI_CLIENT_FULL_COUNT]) + 1);
-				spin_unlock_bh(&hif->lock);
-				hif_lib_indicate_client(cid, EVENT_RX_PKT_IND, qno);
-				spin_lock_bh(&hif->lock);
-				if (unlikely(!test_bit(cid, &hif->client_status) ||
-					     qno >= hif->client[cid].rx_qn)) {
-					free_buf = pkt_hdr_ptr;
-					goto drop_rearm;
-				}
-				goto retry_put;
-			}
-			free_buf = pkt_hdr_ptr;
+		priv_sz = client_ctrl >> 24;
+		if (unlikely(len < sizeof(*pkt_hdr) + priv_sz))
 			goto drop_rearm;
-		}
 
+		pkt_len = len - sizeof(*pkt_hdr) - priv_sz;
+		offset = PFE_PKT_HEADROOM + sizeof(*pkt_hdr) + priv_sz;
+		if (unlikely(pkt_len < ETH_HLEN ||
+			     offset + pkt_len > SKB_WITH_OVERHEAD(PFE_BUF_SIZE)))
+			goto drop_rearm;
+
+		/* Allocate replacement fragment before passing ownership to client. */
+		if (unlikely(pfe_hif_rx_buf_alloc(hif->rx_pool, &new_buf, true)))
+			goto drop_rearm;
+
+		client->rx_pkt(client->priv, rx_buf->pkt - PFE_PKT_HEADROOM,
+			       pkt_len, offset, client_ctrl);
+
+		*rx_buf = new_buf;
 		WRITE_ONCE(hif->napi_counters[NAPI_PACKET_COUNT],
 			   READ_ONCE(hif->napi_counters[NAPI_PACKET_COUNT]) + 1);
-		goto rearm_desc;
-
-drop_rearm:
-		dma = pfe_hif_buf_map(hif->dev, free_buf);
-		if (unlikely(dma_mapping_error(hif->dev, dma))) {
-			/* Avoid trapping the ring on an unmapped descriptor. */
-			pfe_hif_spare_buf_put(free_buf);
-			hif->rx_buf_addr[rtc] = NULL;
-			writel(0, &desc->data);
-			writel(0, &desc->status);
-			wmb();
-			writel(0, &desc->ctrl);
-			rtc = (rtc + 1) & (hif->RxRingSize - 1);
-			rx_processed++;
-			WRITE_ONCE(hif->napi_counters[NAPI_DESC_COUNT],
-				   READ_ONCE(hif->napi_counters[NAPI_DESC_COUNT]) + 1);
-			continue;
-		}
 		goto program_desc;
 
-rearm_desc:
-		dma = pfe_hif_buf_dma(free_buf);
-		if (unlikely(dma_mapping_error(hif->dev, dma))) {
-			dma = pfe_hif_buf_map(hif->dev, free_buf);
-			if (unlikely(dma_mapping_error(hif->dev, dma))) {
-				pfe_hif_spare_buf_put(free_buf);
-				hif->rx_buf_addr[rtc] = NULL;
-				writel(0, &desc->data);
-				writel(0, &desc->status);
-				wmb();
-				writel(0, &desc->ctrl);
-				rtc = (rtc + 1) & (hif->RxRingSize - 1);
-				rx_processed++;
-				WRITE_ONCE(hif->napi_counters[NAPI_DESC_COUNT],
-					   READ_ONCE(hif->napi_counters[NAPI_DESC_COUNT]) + 1);
-				continue;
-			}
-		}
+drop_rearm:
+		WRITE_ONCE(hif->napi_counters[NAPI_CLIENT_DROP_COUNT],
+			   READ_ONCE(hif->napi_counters[NAPI_CLIENT_DROP_COUNT]) + 1);
+		dma_sync_single_for_device(hif->dev, rx_buf->dma, pfe_pkt_size,
+					   DMA_FROM_DEVICE);
 
 program_desc:
-		hif->rx_buf_addr[rtc] = free_buf;
-		writel((u32)dma, &desc->data);
+		writel((u32)rx_buf->dma, &desc->data);
 		writel(0, &desc->status);
 		wmb();
 		writel(BD_CTRL_PKT_INT_EN | BD_CTRL_LIFM | BD_CTRL_DIR |
@@ -391,63 +281,24 @@ program_desc:
 	}
 
 	WRITE_ONCE(hif->RxtocleanIndex, rtc);
-
-	for (i = 0; i < HIF_CLIENTS_MAX; i++) {
-		if (!test_bit(i, &hif->client_status))
-			continue;
-
-		for (q = 0; q < hif->client[i].rx_qn; q++) {
-			struct hif_rx_queue *rxq = &hif->client[i].rx_q[q];
-			u32 prev_idx;
-
-			if (!rxq->base || !rxq->size)
-				continue;
-
-			prev_idx = (rxq->write_idx - 1) & (rxq->size - 1);
-			if (!(READ_ONCE(rxq->base[prev_idx].ctrl) & CL_DESC_OWN))
-				rx_ind[i] |= BIT(q);
-		}
-	}
-
 	return rx_processed;
 }
 
 /*
- * Acknowledge completed descriptors in the client TX queue so
- * hif_lib_tx_get_next_complete() can reclaim the associated sk_buff.
+ * Reclaim up to @count completed TX descriptors, unmap DMA segments, free
+ * completed skbs, and accumulate per-client BQL counters in @batch.
  * Caller must hold hif->tx_lock.
  */
-static void pfe_hif_ack_client_tx_desc(struct pfe_hif *hif, u8 client_id, u8 q_no)
-{
-	struct hif_tx_queue *txq;
-	struct tx_queue_desc *cl_desc;
-	u32 c_ctrl;
-
-	if (client_id >= HIF_CLIENTS_MAX || q_no >= HIF_CLIENT_QUEUES_MAX)
-		return;
-
-	txq = &hif->client[client_id].tx_q[q_no];
-	if (!txq->base || !txq->size)
-		return;
-
-	cl_desc = txq->base + txq->ack_idx;
-	c_ctrl = READ_ONCE(cl_desc->ctrl);
-	if (c_ctrl & CL_DESC_OWN)
-		WRITE_ONCE(cl_desc->ctrl, c_ctrl & ~CL_DESC_OWN);
-
-	txq->ack_idx = (txq->ack_idx + 1) & (txq->size - 1);
-}
-
-/*
- * Reclaim up to @count completed TX descriptors from the HIF ring and
- * unmap associated DMA buffers. Caller must hold hif->tx_lock.
- */
-void __hif_tx_done_process(struct pfe_hif *hif, int count)
+int __hif_tx_done_process(struct pfe_hif *hif, int count,
+			  struct pfe_tx_done_batch *batch)
 {
 	struct hif_desc *desc;
 	struct hif_desc_sw *sw;
 	u32 ctrl;
 	int ttc, tx_processed = 0;
+
+	if (batch)
+		memset(batch, 0, sizeof(*batch));
 
 	ttc = hif->Txtoclean;
 
@@ -471,17 +322,20 @@ void __hif_tx_done_process(struct pfe_hif *hif, int count)
 						 DMA_TO_DEVICE);
 		}
 
-		pfe_hif_ack_client_tx_desc(hif, sw->client_id, sw->q_no);
+		if (sw->client_id < HIF_CLIENTS_MAX &&
+		    hif->client_tx_pending[sw->client_id])
+			hif->client_tx_pending[sw->client_id]--;
 
-		if (sw->orphaned_skb) {
-			dev_consume_skb_any(sw->orphaned_skb);
-			sw->orphaned_skb = NULL;
+		if (sw->is_last && sw->skb) {
+			if (batch && sw->client_id < HIF_CLIENTS_MAX &&
+			    sw->client_gen == hif->client_gen[sw->client_id]) {
+				batch->pkts[sw->client_id]++;
+				batch->bytes[sw->client_id] += sw->skb->len;
+			}
+			dev_consume_skb_any(sw->skb);
 		}
 
-		sw->data = 0;
-		sw->len = 0;
-		sw->map_type = PFE_TX_MAP_NONE;
-		sw->is_last = false;
+		memset(sw, 0, sizeof(*sw));
 
 		writel(0, &desc->ctrl);
 		writel(0, &desc->status);
@@ -492,71 +346,56 @@ void __hif_tx_done_process(struct pfe_hif *hif, int count)
 	}
 
 	WRITE_ONCE(hif->Txtoclean, ttc);
+	return tx_processed;
 }
 
 /*
- * Notify clients requesting TXDONE interrupts once descriptors have been
- * acknowledged by __hif_tx_done_process(). Must be called WITHOUT holding
- * hif->tx_lock or hif->lock so client event handlers can safely acquire
- * tx_clean_lock -> hif->tx_lock without lock inversion or self-deadlock.
+ * Deliver completed TX packet/byte counts to clients so they can update BQL
+ * and wake stopped queues. Must be called WITHOUT holding hif->tx_lock or
+ * priv->tx_clean_lock. Protected against concurrent client unregistration by
+ * RCU read-side critical section paired with synchronize_rcu() on unregister.
  */
-void pfe_tx_do_cleanup(struct pfe_hif *hif)
+void pfe_tx_dispatch_batch(struct pfe_hif *hif,
+			   const struct pfe_tx_done_batch *batch)
 {
-	u16 tx_ind[HIF_CLIENTS_MAX] = { 0 };
-	unsigned long flags;
-	int i, q;
+	struct pfe *pfe = hif_to_pfe(hif);
+	int i;
 
-	spin_lock_bh(&hif->tx_lock);
+	rcu_read_lock();
 	for (i = 0; i < HIF_CLIENTS_MAX; i++) {
-		bool want_irq;
+		struct hif_client_s *client;
 
-		if (!test_bit(i, &hif->client_status))
+		if (!batch->pkts[i])
 			continue;
 
-		spin_lock_irqsave(&hif->irq_lock, flags);
-		want_irq = test_bit(i, &hif->tx_irq_clients);
-		spin_unlock_irqrestore(&hif->irq_lock, flags);
-		if (!want_irq)
-			continue;
-
-		for (q = 0; q < hif->client[i].tx_qn; q++) {
-			struct hif_tx_queue *txq = &hif->client[i].tx_q[q];
-
-			if (!txq->base || !txq->size)
-				continue;
-
-			tx_ind[i] |= BIT(q);
-		}
+		client = READ_ONCE(pfe->hif_client[i]);
+		if (client && client->tx_done)
+			client->tx_done(client->priv, batch->pkts[i],
+					batch->bytes[i]);
 	}
-	spin_unlock_bh(&hif->tx_lock);
-
-	for (i = 0; i < HIF_CLIENTS_MAX; i++) {
-		unsigned long mask = tx_ind[i];
-
-		for_each_set_bit(q, &mask, HIF_CLIENT_QUEUES_MAX)
-			hif_lib_indicate_client(i, EVENT_TXDONE_IND, q);
-	}
+	rcu_read_unlock();
 }
 
 /*
- * Enqueue pre-mapped SG segments (head already mapped by
- * hif_lib_xmit_pkt_sg()) into the HIF TX ring. Caller must hold hif->tx_lock.
+ * Enqueue pre-mapped SG segments into the HIF TX ring.
+ * Caller must hold hif->tx_lock.
+ *
+ * To avoid racing with an active TX DMA engine on multi-segment packets,
+ * trailing descriptors (1..nr_descs-1) are armed first and descriptor 0 is
+ * published last with BD_CTRL_DESC_EN after a write barrier.
  */
-int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id, unsigned int q_no,
-		      const struct pfe_tx_sg_seg *segs, unsigned int nr_descs)
+int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
+		      const struct pfe_tx_sg_seg *segs, unsigned int nr_descs,
+		      struct sk_buff *skb)
 {
-	struct hif_tx_queue *txq;
+	struct hif_desc *first_desc = NULL;
 	struct hif_desc *desc;
 	struct hif_desc_sw *sw;
+	u32 first_ctrl = 0;
 	u32 tts;
 	unsigned int i;
 
-	if (unlikely(!segs || nr_descs == 0 || client_id >= HIF_CLIENTS_MAX ||
-		     q_no >= hif->client[client_id].tx_qn))
-		return -EINVAL;
-
-	txq = &hif->client[client_id].tx_q[q_no];
-	if (unlikely(!txq->base || !txq->size))
+	if (unlikely(!segs || nr_descs == 0 || client_id >= HIF_CLIENTS_MAX))
 		return -EINVAL;
 
 	if (unlikely(hif->TxAvail < nr_descs))
@@ -573,104 +412,53 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id, unsigned int 
 
 	for (i = 0; i < nr_descs; i++) {
 		bool last = (i == nr_descs - 1);
-		u32 ctrl = BD_CTRL_PKT_INT_EN | BD_CTRL_DIR | BD_CTRL_DESC_EN |
-			   BD_BUF_LEN(segs[i].len);
+		u32 ctrl = BD_CTRL_DIR | BD_CTRL_DESC_EN | BD_BUF_LEN(segs[i].len);
 
 		if (last)
-			ctrl |= BD_CTRL_LIFM;
+			ctrl |= BD_CTRL_LIFM | BD_CTRL_PKT_INT_EN;
 
 		desc = hif->TxBase + tts;
 		sw = &hif->tx_sw_queue[tts];
 
 		sw->data = segs[i].dma;
-		sw->orphaned_skb = NULL;
+		sw->skb = last ? skb : NULL;
 		sw->len = segs[i].len;
 		sw->client_id = client_id;
-		sw->q_no = q_no;
+		sw->client_gen = hif->client_gen[client_id];
 		sw->map_type = segs[i].map_type ? segs[i].map_type : PFE_TX_MAP_SINGLE;
 		sw->is_last = last;
 
 		writel((u32)segs[i].dma, &desc->data);
 		writel(0, &desc->status);
-		wmb();
-		writel(ctrl, &desc->ctrl);
+
+		if (i == 0) {
+			first_desc = desc;
+			first_ctrl = ctrl;
+		} else {
+			wmb();
+			writel(ctrl, &desc->ctrl);
+		}
 
 		tts = (tts + 1) & (hif->TxRingSize - 1);
 	}
 
+	/* Make all SG descriptors visible before arming descriptor 0. */
+	wmb();
+	writel(first_ctrl, &first_desc->ctrl);
+
 	WRITE_ONCE(hif->Txtosend, tts);
 	WRITE_ONCE(hif->TxAvail, hif->TxAvail - nr_descs);
+	hif->client_tx_pending[client_id] += nr_descs;
 
 	hif_tx_dma_start();
 
 	return 0;
 }
 
-/*
- * Orphan any in-flight client TX descriptors on interface teardown so HIF TX
- * completion reclaims skbs without touching the client queue afterward.
- * Caller must hold hif->tx_lock.
- */
-void pfe_hif_tx_orphan_client(struct pfe_hif *hif, unsigned int client_id,
-			      struct hif_client_tx_queue *cl_q)
-{
-	u32 idx, in_flight, i;
-
-	if (client_id >= HIF_CLIENTS_MAX || !cl_q || !cl_q->base || !cl_q->size)
-		return;
-
-	in_flight = min_t(u32, READ_ONCE(cl_q->tx_pending), cl_q->size);
-	idx = cl_q->read_idx;
-
-	while (in_flight-- > 0) {
-		struct tx_queue_desc *cdesc = cl_q->base + idx;
-		u32 c_ctrl = READ_ONCE(cdesc->ctrl);
-		struct sk_buff *skb = cdesc->data;
-
-		if (skb && (CL_DESC_GET_FLAGS(c_ctrl) & HIF_DATA_VALID)) {
-			u32 tx_in_flight = hif->TxRingSize - hif->TxAvail;
-			u32 s_idx = hif->Txtoclean;
-
-			/*
-			 * Attach orphaned_skb to the packet's last (LIFM) HIF
-			 * descriptor so it is freed only after all SG fragments
-			 * have finished DMA and been unmapped.
-			 */
-			for (i = 0; i < tx_in_flight; i++) {
-				struct hif_desc_sw *sw = &hif->tx_sw_queue[s_idx];
-
-				if (sw->client_id == client_id && sw->is_last &&
-				    !sw->orphaned_skb) {
-					sw->orphaned_skb = skb;
-					skb = NULL;
-					break;
-				}
-				s_idx = (s_idx + 1) & (hif->TxRingSize - 1);
-			}
-
-			if (skb)
-				dev_consume_skb_any(skb);
-		}
-
-		cdesc->data = NULL;
-		WRITE_ONCE(cdesc->ctrl, 0);
-		idx = (idx + 1) & (cl_q->size - 1);
-	}
-
-	cl_q->read_idx = idx;
-	WRITE_ONCE(cl_q->tx_pending, 0);
-}
-
-/*
- * Handle client registration/unregistration requests from hif_lib.
- */
 void hif_process_client_req(struct pfe_hif *hif, int req, int data1, int data2)
 {
-	struct hif_client_shm *client_shm;
-	struct hif_client_s *lib_client;
 	unsigned long flags;
 	int id = data1;
-	int q;
 
 	(void)data2;
 
@@ -679,52 +467,16 @@ void hif_process_client_req(struct pfe_hif *hif, int req, int data1, int data2)
 
 	switch (req) {
 	case REQUEST_CL_REGISTER:
-		if (!hif->shm)
-			return;
-		client_shm = &hif->shm->client[id];
-		lib_client = READ_ONCE(g_pfe->hif_client[id]);
-
-		spin_lock_bh(&hif->lock);
 		spin_lock_bh(&hif->tx_lock);
-		hif->client[id].rx_qn = CLIENT_CTRL_RX_Q_CNT(client_shm->ctrl);
-		hif->client[id].tx_qn = CLIENT_CTRL_TX_Q_CNT(client_shm->ctrl);
-
-		for (q = 0; q < hif->client[id].rx_qn && q < HIF_CLIENT_QUEUES_MAX; q++) {
-			struct rx_queue_desc *rbase =
-				(lib_client && lib_client->rx_q[q].base) ?
-				lib_client->rx_q[q].base :
-				(struct rx_queue_desc *)(uintptr_t)client_shm->rx_qbase +
-				q * client_shm->rx_qsize;
-
-			hif->client[id].rx_q[q].base = rbase;
-			hif->client[id].rx_q[q].size = client_shm->rx_qsize;
-			hif->client[id].rx_q[q].write_idx = 0;
-		}
-
-		for (q = 0; q < hif->client[id].tx_qn && q < HIF_CLIENT_QUEUES_MAX; q++) {
-			struct tx_queue_desc *tbase =
-				(lib_client && lib_client->tx_q[q].base) ?
-				lib_client->tx_q[q].base :
-				(struct tx_queue_desc *)(uintptr_t)client_shm->tx_qbase +
-				q * client_shm->tx_qsize;
-
-			hif->client[id].tx_q[q].base = tbase;
-			hif->client[id].tx_q[q].size = client_shm->tx_qsize;
-			hif->client[id].tx_q[q].ack_idx = 0;
-		}
-
-		set_bit(id, &hif->client_status);
+		set_bit(id, &hif->client_active);
 		spin_unlock_bh(&hif->tx_lock);
-		spin_unlock_bh(&hif->lock);
 		break;
 
 	case REQUEST_CL_UNREGISTER:
-		spin_lock_bh(&hif->lock);
 		spin_lock_bh(&hif->tx_lock);
-		clear_bit(id, &hif->client_status);
-		memset(&hif->client[id], 0, sizeof(hif->client[id]));
+		clear_bit(id, &hif->client_active);
+		hif->client_gen[id]++;
 		spin_unlock_bh(&hif->tx_lock);
-		spin_unlock_bh(&hif->lock);
 
 		spin_lock_irqsave(&hif->irq_lock, flags);
 		clear_bit(id, &hif->tx_irq_clients);
@@ -758,41 +510,31 @@ void pfe_hif_release_tx_irq(struct pfe_hif *hif, unsigned int client_id)
 	}
 }
 
-/*
- * NAPI poll routine servicing RX descriptors and TX completions.
- */
 static int pfe_hif_rx_poll(struct napi_struct *napi, int budget)
 {
 	struct pfe_hif *hif = container_of(napi, struct pfe_hif, napi);
-	u16 rx_ind[HIF_CLIENTS_MAX] = { 0 };
+	struct pfe_tx_done_batch tx_batch;
 	unsigned long flags;
-	int work_done, i, q;
+	int work_done, tx_done;
 
 	WRITE_ONCE(hif->napi_counters[NAPI_POLL_COUNT],
 		   READ_ONCE(hif->napi_counters[NAPI_POLL_COUNT]) + 1);
 
-	spin_lock_bh(&hif->lock);
-	work_done = pfe_hif_rx_process(hif, budget, rx_ind);
-	spin_unlock_bh(&hif->lock);
+	work_done = pfe_hif_rx_process(hif, budget);
 
-	for (i = 0; i < HIF_CLIENTS_MAX; i++) {
-		unsigned long mask = rx_ind[i];
+	tx_done = hif_tx_done_process(hif, TX_FREE_MAX_COUNT, &tx_batch);
+	pfe_tx_dispatch_batch(hif, &tx_batch);
 
-		for_each_set_bit(q, &mask, HIF_CLIENT_QUEUES_MAX)
-			hif_lib_indicate_client(i, EVENT_RX_PKT_IND, q);
-	}
-
-	spin_lock_bh(&hif->tx_lock);
-	__hif_tx_done_process(hif, TX_FREE_MAX_COUNT);
-	spin_unlock_bh(&hif->tx_lock);
-
-	pfe_tx_do_cleanup(hif);
+	/* Keep polling if TX reclaim hit its per-poll cap and budget allows. */
+	if (tx_done >= TX_FREE_MAX_COUNT && budget > 0)
+		work_done = budget;
 
 	if (work_done < budget) {
 		if (napi_complete_done(napi, work_done)) {
 			spin_lock_irqsave(&hif->irq_lock, flags);
-			writel_relaxed(readl_relaxed(HIF_INT_ENABLE) | HIF_INT_MASK,
-				       HIF_INT_ENABLE);
+			if (likely(hif->started))
+				writel_relaxed(readl_relaxed(HIF_INT_ENABLE) |
+					       HIF_INT_MASK, HIF_INT_ENABLE);
 			spin_unlock_irqrestore(&hif->irq_lock, flags);
 		}
 	} else {
@@ -826,7 +568,6 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 		return IRQ_NONE;
 	}
 
-	/* Ack active HIF interrupts before masking so edge/level status clears. */
 	writel_relaxed(active, HIF_INT_SRC);
 	writel_relaxed(int_enable & ~HIF_INT_MASK, HIF_INT_ENABLE);
 	spin_unlock(&hif->irq_lock);
@@ -853,7 +594,6 @@ int pfe_hif_init(struct pfe *pfe)
 	hif->irq = pfe->irq;
 
 	spin_lock_init(&hif->tx_lock);
-	spin_lock_init(&hif->lock);
 	spin_lock_init(&hif->irq_lock);
 
 	err = pfe_hif_alloc_descr(hif);
@@ -877,6 +617,7 @@ int pfe_hif_init(struct pfe *pfe)
 	hif_init();
 
 	spin_lock_irqsave(&hif->irq_lock, flags);
+	hif->started = 0;
 	writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_MASK, HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
@@ -902,10 +643,10 @@ int pfe_hif_init(struct pfe *pfe)
 	hif_tx_enable();
 
 	spin_lock_irqsave(&hif->irq_lock, flags);
+	hif->started = 1;
 	writel_relaxed(readl_relaxed(HIF_INT_ENABLE) | HIF_INT_MASK, HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
-	hif->started = 1;
 	return 0;
 
 err_free_hif_irq:
@@ -926,9 +667,8 @@ void pfe_hif_exit(struct pfe *pfe)
 	struct pfe_hif *hif = &pfe->hif;
 	unsigned long flags;
 
-	hif->started = 0;
-
 	spin_lock_irqsave(&hif->irq_lock, flags);
+	hif->started = 0;
 	writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_MASK, HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
@@ -947,5 +687,6 @@ void pfe_hif_exit(struct pfe *pfe)
 	}
 
 	pfe_hif_release_buffers(hif);
+	pfe_hif_release_tx_buffers(hif);
 	pfe_hif_free_descr(hif);
 }
