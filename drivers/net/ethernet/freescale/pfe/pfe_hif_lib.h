@@ -12,6 +12,7 @@
 #include "pfe_hw_lib.h"
 
 struct pfe;
+struct page;
 struct net_device;
 struct sk_buff;
 struct pfe_tx_sg_seg;
@@ -51,8 +52,8 @@ struct hif_client_s {
 	int rx_qn;
 	int tx_qsize;
 	int rx_qsize;
-	void (*rx_pkt)(void *priv, void *buf_addr, unsigned int len,
-		       unsigned int offset, u32 client_ctrl);
+	void (*rx_pkt)(void *priv, struct page *rx_page, unsigned int rx_offset,
+		       unsigned int len, unsigned int offset, u32 client_ctrl);
 	void (*tx_done)(void *priv, unsigned int pkts, unsigned int bytes);
 };
 

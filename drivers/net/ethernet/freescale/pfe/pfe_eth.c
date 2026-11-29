@@ -345,12 +345,18 @@ static void pfe_gemac_init(struct pfe_eth_priv_s *priv)
 static void pfe_eth_start(struct pfe_eth_priv_s *priv)
 {
 	gpi_enable(priv->GPI_baseaddr);
-	gemac_enable(priv->EMAC_baseaddr);
 }
 
 static void pfe_eth_stop(struct pfe_eth_priv_s *priv)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->lock, flags);
 	gemac_disable(priv->EMAC_baseaddr);
+	priv->oldlink = 0;
+	priv->oldspeed = SPEED_UNKNOWN;
+	priv->oldduplex = DUPLEX_UNKNOWN;
+	spin_unlock_irqrestore(&priv->lock, flags);
 	gpi_disable(priv->GPI_baseaddr);
 }
 
@@ -596,15 +602,13 @@ static int pfe_eth_open(struct net_device *dev)
 	addr.top = get_unaligned_le16(dev->dev_addr + 4);
 	gemac_set_laddrN(priv->EMAC_baseaddr, &addr, 1);
 	pfe_eth_class_register_port(priv);
+	pfe_eth_start(priv);
 
 	if (pfe_phy_init(dev)) {
 		netdev_info(dev, "no phy-handle in DT yet -- link will stay down\n");
 		netif_carrier_off(dev);
 	}
 
-	pfe_eth_start(priv);
-	if (priv->phydev)
-		pfe_phy_restore_led_mode(priv->phydev);
 	netif_start_queue(dev);
 
 	return 0;
@@ -634,7 +638,12 @@ static int pfe_eth_close(struct net_device *dev)
 	while (hif_lib_tx_pending(&priv->client) && retries-- > 0) {
 		struct pfe_tx_done_batch batch;
 
+		spin_lock_bh(&priv->tx_clean_lock);
 		hif_tx_done_process(&priv->pfe->hif, HIF_TX_DESC_NT, &batch);
+		if (batch.pkts && likely(priv->tx_wake_thres))
+			netdev_completed_queue(dev, batch.pkts, batch.bytes);
+		spin_unlock_bh(&priv->tx_clean_lock);
+
 		if (!hif_lib_tx_pending(&priv->client))
 			break;
 		usleep_range(100, 200);

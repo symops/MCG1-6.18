@@ -525,7 +525,7 @@ static inline void hif_rx_drop_advance(struct pfe_hif *hif, struct hif_desc *des
  * Each frame starts with a 6-byte struct hif_hdr placed at PFE_PKT_HEADROOM
  * by the PFE Class/TMU firmware, followed immediately by the Ethernet frame.
  */
-static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
+static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 {
 	struct pfe *pfe = container_of(hif, struct pfe, hif);
 	u32 ring_mask = hif->RxRingSize - 1;
@@ -542,6 +542,8 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 	int work_done = 0;
 	bool refilled = false;
 
+	*rx_stall = false;
+
 	rcu_read_lock();
 	client = rcu_dereference(pfe->hif_client[PFE_CL_GEM0]);
 
@@ -552,8 +554,10 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 
 		if (unlikely(!sw->page)) {
 			hif_rx_refill_one(hif, desc, sw);
-			if (!sw->page)
+			if (!sw->page) {
+				*rx_stall = true;
 				break;
+			}
 			refilled = true;
 		}
 
@@ -569,6 +573,7 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 				hif->rx_drop_multi_bd = false;
 			hif_rx_drop_advance(hif, desc, sw, desc_p, ring_mask,
 					    &refilled);
+			work_done++;
 			continue;
 		}
 
@@ -576,6 +581,7 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 			hif->rx_drop_multi_bd = true;
 			hif_rx_drop_advance(hif, desc, sw, desc_p, ring_mask,
 					    &refilled);
+			work_done++;
 			continue;
 		}
 
@@ -584,6 +590,7 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 			     len > PFE_BUF_SIZE - SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))) {
 			hif_rx_drop_advance(hif, desc, sw, desc_p, ring_mask,
 					    &refilled);
+			work_done++;
 			continue;
 		}
 
@@ -600,6 +607,7 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 			     !client || !client->rx_pkt)) {
 			hif_rx_drop_advance(hif, desc, sw, desc_p, ring_mask,
 					    &refilled);
+			work_done++;
 			continue;
 		}
 
@@ -635,22 +643,29 @@ static int pfe_hif_rx_poll(struct napi_struct *napi, int budget)
 	struct pfe_hif *hif = container_of(napi, struct pfe_hif, napi);
 	struct pfe_tx_done_batch tx_batch;
 	int work_done;
+	bool rx_stall = false;
+	bool tx_more;
 	unsigned long flags;
 
 	hif_tx_done_process(hif, TX_FREE_MAX_COUNT, &tx_batch);
 	pfe_tx_dispatch_batch(hif, &tx_batch);
+	tx_more = (tx_batch.total_reclaimed >= TX_FREE_MAX_COUNT);
 
-	work_done = pfe_hif_rx_process(hif, budget);
-	if (work_done < budget && napi_complete_done(napi, work_done)) {
+	work_done = pfe_hif_rx_process(hif, budget, &rx_stall);
+	if (!rx_stall && !tx_more &&
+	    work_done < budget && napi_complete_done(napi, work_done)) {
+		u32 unmask;
+
 		spin_lock_irqsave(&hif->irq_lock, flags);
-		pfe_hif_set_int_enable_locked(hif,
-					      hif->int_en_cache |
-					      HIF_INT_EN |
-					      HIF_RXPKT_INT_EN);
+		unmask = hif->int_en_cache | HIF_INT_EN | HIF_RXPKT_INT_EN;
+		if (hif->tx_irq_clients)
+			unmask |= HIF_TXPKT_INT_EN;
+		pfe_hif_set_int_enable_locked(hif, unmask);
 		spin_unlock_irqrestore(&hif->irq_lock, flags);
+		return work_done;
 	}
 
-	return work_done;
+	return budget;
 }
 
 static irqreturn_t hif_isr(int irq, void *dev_id)
@@ -669,10 +684,14 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 		return IRQ_NONE;
 	}
 
-	int_status &= ~(HIF_INT | HIF_TXPKT_INT);
+	int_status &= ~HIF_INT;
 	if (int_status & HIF_RXPKT_INT) {
 		int_status &= ~HIF_RXPKT_INT;
 		int_enable_mask &= ~HIF_RXPKT_INT_EN;
+	}
+	if (int_status & HIF_TXPKT_INT) {
+		int_status &= ~HIF_TXPKT_INT;
+		int_enable_mask &= ~HIF_TXPKT_INT_EN;
 	}
 
 	pfe_hif_set_int_enable_locked(hif, int_enable_mask);

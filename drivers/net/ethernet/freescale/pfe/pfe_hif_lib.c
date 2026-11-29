@@ -32,7 +32,7 @@ int hif_lib_client_register(struct hif_client_s *client)
 	if (READ_ONCE(pfe->hif_client[PFE_CL_GEM0]))
 		return -EINVAL;
 
-	WRITE_ONCE(pfe->hif_client[PFE_CL_GEM0], client);
+	rcu_assign_pointer(pfe->hif_client[PFE_CL_GEM0], client);
 	spin_lock_bh(&hif->tx_lock);
 	hif->client_gen[PFE_CL_GEM0]++;
 	set_bit(PFE_CL_GEM0, &hif->client_active);
@@ -62,7 +62,7 @@ int hif_lib_client_unregister(struct hif_client_s *client)
 	hif_tx_done_process(hif, HIF_TX_DESC_NT, &batch);
 	pfe_tx_dispatch_batch(hif, &batch);
 
-	WRITE_ONCE(pfe->hif_client[PFE_CL_GEM0], NULL);
+	RCU_INIT_POINTER(pfe->hif_client[PFE_CL_GEM0], NULL);
 	/*
 	 * Wait for any concurrent pfe_hif_rx_process() or pfe_tx_dispatch_batch()
 	 * RCU readers to finish before the caller frees client->priv.
