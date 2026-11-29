@@ -19,6 +19,8 @@
 #include "pfe_hw_lib.h"
 #include "pfe_hif_lib.h"
 
+#define PFE_GEM0_ID		0
+
 #define EMAC_TXQ_CNT		16
 #define EMAC_TXQ_DEPTH		HIF_TX_DESC_NT
 #define EMAC_RXQ_CNT		3
@@ -61,7 +63,6 @@ struct pfe_eth_priv_s {
 	int high_tmuQ;
 	struct net_device *dev;
 	struct device_node *of_node;
-	unsigned int id;
 
 	spinlock_t lock;		/* protects oldspeed/oldduplex/oldlink & EMAC regs */
 	spinlock_t tx_clean_lock;	/* protects TX completion/BQL/stop-wake state */

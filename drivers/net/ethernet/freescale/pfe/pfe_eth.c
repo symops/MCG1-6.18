@@ -972,16 +972,10 @@ MODULE_PARM_DESC(mac_addr, "Initial MAC address for GEM0");
 
 static void pfe_parse_mac_str(const char *str)
 {
-	char buf[64];
-	char *tok;
-
 	pfe_boot_mac0_valid = false;
 	if (!str || !*str)
 		return;
-	strscpy(buf, str, sizeof(buf));
-	tok = strsep(&buf[0], ",");
-	if (tok && *tok && mac_pton(tok, pfe_boot_mac0) &&
-	    is_valid_ether_addr(pfe_boot_mac0))
+	if (mac_pton(str, pfe_boot_mac0) && is_valid_ether_addr(pfe_boot_mac0))
 		pfe_boot_mac0_valid = true;
 }
 
@@ -1040,7 +1034,7 @@ static struct device_node *pfe_find_gem0_node(struct device_node *pfe_np)
 
 		if (!of_device_is_compatible(np, "fsl,ls1024a-pfe-gem"))
 			continue;
-		if (!of_property_read_u32(np, "reg", &id) && id == 0)
+		if (!of_property_read_u32(np, "reg", &id) && id == PFE_GEM0_ID)
 			return np;
 	}
 
@@ -1077,7 +1071,6 @@ static int pfe_eth_probe_gem0(struct pfe *pfe, struct device_node *np)
 	priv = netdev_priv(dev);
 	priv->pfe = pfe;
 	priv->dev = dev;
-	priv->id = 0;
 	priv->of_node = of_node_get(np);
 	priv->closing = true;
 	spin_lock_init(&priv->lock);
