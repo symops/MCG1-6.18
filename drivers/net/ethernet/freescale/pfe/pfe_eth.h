@@ -24,6 +24,7 @@
 #include <linux/types.h>
 
 #include "pfe_hif_lib.h"
+#include "pfe_hw_lib.h"
 
 #define EMAC_TXQ_CNT		16
 #define EMAC_TXQ_DEPTH		HIF_TX_DESC_NT
@@ -57,7 +58,7 @@
 #endif
 
 #ifndef EMAC_SPEC_ADDR_MAX
-#define EMAC_SPEC_ADDR_MAX	4
+#define EMAC_SPEC_ADDR_MAX	32
 #endif
 
 struct pfe_eth_sw_stats {
@@ -85,7 +86,7 @@ struct pfe_eth_priv_s {
 	struct device_node *of_node;
 	unsigned int id;
 
-	spinlock_t lock;		/* protects oldspeed/oldduplex/oldlink */
+	spinlock_t lock;		/* protects oldspeed/oldduplex/oldlink & EMAC regs */
 	spinlock_t tx_clean_lock;	/* protects TX completion/BQL/stop-wake state */
 	unsigned int tx_wake_thres;
 	bool tx_irq_requested;

@@ -48,6 +48,10 @@ int hif_lib_client_unregister(struct hif_client_s *client)
 	pfe = client->pfe;
 	hif_process_client_req(&pfe->hif, REQUEST_CL_UNREGISTER, client->id);
 	WRITE_ONCE(pfe->hif_client[client->id], NULL);
+	/*
+	 * Wait for any concurrent pfe_hif_rx_process() or pfe_tx_dispatch_batch()
+	 * RCU readers to finish before the caller frees client->priv.
+	 */
 	synchronize_rcu();
 	napi_synchronize(&pfe->hif.napi);
 
@@ -110,11 +114,9 @@ static void hif_lib_unmap_head_segs(struct device *dma_dev,
 {
 	unsigned int i;
 
-	for (i = 0; i < count; i++) {
-		if (!dma_mapping_error(dma_dev, segs[i].dma))
-			dma_unmap_single(dma_dev, segs[i].dma, segs[i].len,
-					 DMA_TO_DEVICE);
-	}
+	for (i = 0; i < count; i++)
+		dma_unmap_single(dma_dev, segs[i].dma, segs[i].len,
+				 DMA_TO_DEVICE);
 }
 
 /*
@@ -132,6 +134,7 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 	struct pfe_tx_sg_seg segs[PFE_TX_MAX_SG_DESCS];
 	unsigned int nr_head_segs = 0;
 	unsigned int nr_descs;
+	unsigned int skb_len = skb ? skb->len : 0;
 	unsigned int rem, i;
 	u8 *ptr;
 	int rc;
@@ -171,27 +174,43 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 	for (i = 0; i < nr_frags; i++)
 		segs[nr_head_segs + i] = frag_segs[i];
 
+	/*
+	 * Follow lock hierarchy: tx_clean_lock -> hif->tx_lock.
+	 * Account netdev_sent_queue() before publishing the descriptor so an
+	 * immediate TX completion on another CPU cannot call
+	 * netdev_completed_queue() ahead of netdev_sent_queue().
+	 */
+	if (client->tx_clean_lock)
+		spin_lock_bh(client->tx_clean_lock);
 	spin_lock_bh(&hif->tx_lock);
+
 	if (unlikely(!test_bit(client->id, &hif->client_active))) {
 		spin_unlock_bh(&hif->tx_lock);
+		if (client->tx_clean_lock)
+			spin_unlock_bh(client->tx_clean_lock);
 		hif_lib_unmap_head_segs(hif->dev, segs, nr_head_segs);
 		return -ENODEV;
 	}
 
+	if (dev && skb) {
+		skb_tx_timestamp(skb);
+		netdev_sent_queue(dev, skb_len);
+	}
+
 	rc = __hif_xmit_pkt_sg(hif, client->id, segs, nr_descs, skb);
 	if (unlikely(rc)) {
+		if (dev && skb)
+			netdev_completed_queue(dev, 1, skb_len);
 		spin_unlock_bh(&hif->tx_lock);
+		if (client->tx_clean_lock)
+			spin_unlock_bh(client->tx_clean_lock);
 		hif_lib_unmap_head_segs(hif->dev, segs, nr_head_segs);
 		return rc;
 	}
 
-	if (skb)
-		skb_tx_timestamp(skb);
-
-	/* Account the exact skb->len that __hif_tx_done_process() will complete. */
-	if (dev && skb)
-		netdev_sent_queue(dev, skb->len);
 	spin_unlock_bh(&hif->tx_lock);
+	if (client->tx_clean_lock)
+		spin_unlock_bh(client->tx_clean_lock);
 
 	return 0;
 }

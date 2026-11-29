@@ -6,6 +6,7 @@
 #ifndef _PFE_HIF_LIB_H_
 #define _PFE_HIF_LIB_H_
 
+#include <linux/spinlock.h>
 #include <linux/types.h>
 
 struct pfe;
@@ -22,6 +23,11 @@ enum {
 #define HIF_RX_QUEUES_MAX	16
 #define HIF_TX_QUEUES_MAX	16
 
+/*
+ * Maximum scatter-gather descriptors per packet on the shared HIF TX ring.
+ * Must stay <= PFE_TX_STOP_THRES so a single multi-frag packet never deadlocks
+ * queue wakeups.
+ */
 #define PFE_TX_MAX_SG_DESCS	16
 #define PFE_HIF_MAX_BD_LEN	4096U
 
@@ -38,6 +44,7 @@ struct hif_client_s {
 	int id;
 	struct pfe *pfe;
 	void *priv;
+	spinlock_t *tx_clean_lock;
 	int tx_qn;
 	int rx_qn;
 	int tx_qsize;
