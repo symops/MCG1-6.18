@@ -183,6 +183,9 @@ static void pfe_phy_restore_led_mode(struct phy_device *phydev)
 		    BCM54XX_SHD_LEDS1_LED3(BCM_LED_SRC_LINKSPD2);
 	int rc;
 
+	if ((phydev->phy_id & PHY_ID_MASK) != PHY_ID_BCM54612E)
+		return;
+
 	rc = phy_write(phydev, MII_BCM54XX_SHD,
 		       MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_LEDS1) |
 		       MII_BCM54XX_SHD_DATA(leds1));
@@ -489,12 +492,30 @@ static void pfe_eth_class_register_port(struct pfe_eth_priv_s *priv)
 	}
 }
 
+static void pfe_eth_apply_rxcsum_feature(struct pfe_eth_priv_s *priv,
+					 netdev_features_t features)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->lock, flags);
+	if (features & NETIF_F_RXCSUM)
+		gemac_enable_rx_checksum_offload(priv->EMAC_baseaddr);
+	else
+		gemac_disable_rx_checksum_offload(priv->EMAC_baseaddr);
+	spin_unlock_irqrestore(&priv->lock, flags);
+}
+
 static int pfe_eth_open(struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 	struct hif_client_s *client = &priv->client;
 	MAC_ADDR addr;
 	int rc;
+
+	if (!is_valid_ether_addr(dev->dev_addr)) {
+		netdev_err(dev, "invalid MAC address\n");
+		return -EADDRNOTAVAIL;
+	}
 
 	memset(client, 0, sizeof(*client));
 	client->id = pfe_gem_cfg[priv->id].client_id;
@@ -521,12 +542,8 @@ static int pfe_eth_open(struct net_device *dev)
 	}
 
 	pfe_gemac_init(priv);
+	pfe_eth_apply_rxcsum_feature(priv, dev->features);
 
-	if (!is_valid_ether_addr(dev->dev_addr)) {
-		netdev_err(dev, "invalid MAC address\n");
-		rc = -EADDRNOTAVAIL;
-		goto err_addr;
-	}
 	/*
 	 * gemac_set_laddrN() takes a MAC_ADDR {u32 bottom; u32 top;} pair.
 	 * The vendor driver gets there via (MAC_ADDR *)dev->dev_addr, which
@@ -555,13 +572,6 @@ static int pfe_eth_open(struct net_device *dev)
 	netif_start_queue(dev);
 
 	return 0;
-
-err_addr:
-	spin_lock_bh(&priv->tx_clean_lock);
-	priv->closing = true;
-	spin_unlock_bh(&priv->tx_clean_lock);
-	hif_lib_client_unregister(client);
-	return rc;
 
 err_register:
 	spin_lock_bh(&priv->tx_clean_lock);
@@ -627,7 +637,8 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 	struct pfe_tx_sg_seg frag_segs[PFE_TX_MAX_SG_DESCS - 1];
 	unsigned int nr_frag_segs = 0;
 	unsigned int pkt_len = skb->len;
-	unsigned int req_descs = 1;
+	unsigned int head_descs;
+	unsigned int req_descs;
 	u32 ctrl = 0;
 	int rc;
 
@@ -637,10 +648,14 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 	if (skb->ip_summed == CHECKSUM_PARTIAL)
 		ctrl = HIF_CTRL_TX_CHECKSUM;
 
+	head_descs = DIV_ROUND_UP(sizeof(struct hif_hdr) + skb_headlen(skb),
+				  PFE_HIF_MAX_BD_LEN);
+	req_descs = head_descs;
+
 	if (skb_is_nonlinear(skb)) {
 		bool need_linearize = skb_has_frag_list(skb);
 		unsigned int nr_frags = skb_shinfo(skb)->nr_frags;
-		unsigned int est_descs = 1;
+		unsigned int est_descs = head_descs;
 		unsigned int i;
 
 		for (i = 0; !need_linearize && i < nr_frags; i++) {
@@ -652,8 +667,18 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 			if (est_descs > PFE_TX_MAX_SG_DESCS)
 				need_linearize = true;
 		}
-		if (!need_linearize)
+		if (need_linearize)
+			req_descs = DIV_ROUND_UP(sizeof(struct hif_hdr) +
+						 max_t(unsigned int, pkt_len, ETH_ZLEN),
+						 PFE_HIF_MAX_BD_LEN);
+		else
 			req_descs = est_descs;
+
+		if (unlikely(req_descs > PFE_TX_MAX_SG_DESCS)) {
+			dev_kfree_skb_any(skb);
+			dev_core_stats_tx_dropped_inc(dev);
+			return NETDEV_TX_OK;
+		}
 		if (unlikely(hif_lib_tx_avail(&priv->client) < req_descs)) {
 			atomic64_inc(&priv->sw_stats.tx_busy_retries);
 			pfe_eth_reap_tx_and_post(priv, HIF_TX_DESC_NT,
@@ -669,11 +694,19 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 				return NETDEV_TX_OK;
 			}
 		}
-	} else if (unlikely(hif_lib_tx_avail(&priv->client) < req_descs)) {
-		atomic64_inc(&priv->sw_stats.tx_busy_retries);
-		pfe_eth_reap_tx_and_post(priv, HIF_TX_DESC_NT,
-					 PFE_TX_STOP_THRES, true, true);
-		return NETDEV_TX_BUSY;
+	} else {
+		if (unlikely(req_descs > PFE_TX_MAX_SG_DESCS)) {
+			dev_kfree_skb_any(skb);
+			dev_core_stats_tx_dropped_inc(dev);
+			return NETDEV_TX_OK;
+		}
+		if (unlikely(hif_lib_tx_avail(&priv->client) < req_descs)) {
+			atomic64_inc(&priv->sw_stats.tx_busy_retries);
+			pfe_eth_reap_tx_and_post(priv, HIF_TX_DESC_NT,
+						 max_t(unsigned int, PFE_TX_STOP_THRES, req_descs),
+						 true, true);
+			return NETDEV_TX_BUSY;
+		}
 	}
 
 	if (eth_skb_pad(skb)) {
@@ -695,7 +728,9 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 		return NETDEV_TX_OK;
 	}
 
-	if (unlikely(sizeof(struct hif_hdr) + skb_headlen(skb) > PFE_HIF_MAX_BD_LEN)) {
+	head_descs = DIV_ROUND_UP(sizeof(struct hif_hdr) + skb_headlen(skb),
+				  PFE_HIF_MAX_BD_LEN);
+	if (unlikely(head_descs > PFE_TX_MAX_SG_DESCS)) {
 		dev_kfree_skb_any(skb);
 		dev_core_stats_tx_dropped_inc(dev);
 		return NETDEV_TX_OK;
@@ -703,6 +738,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 
 	if (skb_is_nonlinear(skb)) {
 		unsigned int nr_frags = skb_shinfo(skb)->nr_frags;
+		unsigned int max_frag_segs = PFE_TX_MAX_SG_DESCS - head_descs;
 		unsigned int i;
 
 		for (i = 0; i < nr_frags; i++) {
@@ -714,7 +750,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 				unsigned int chunk = min_t(unsigned int, flen,
 							   PFE_HIF_MAX_BD_LEN);
 
-				if (unlikely(nr_frag_segs >= ARRAY_SIZE(frag_segs))) {
+				if (unlikely(nr_frag_segs >= max_frag_segs)) {
 					pfe_eth_unmap_frag_segs(dma_dev, frag_segs,
 								nr_frag_segs);
 					dev_kfree_skb_any(skb);
@@ -750,7 +786,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 			atomic64_inc(&priv->sw_stats.tx_busy_retries);
 			pfe_eth_reap_tx_and_post(priv, HIF_TX_DESC_NT,
 						 max_t(unsigned int, PFE_TX_STOP_THRES,
-						       1 + nr_frag_segs),
+						       head_descs + nr_frag_segs),
 						 true, true);
 			return NETDEV_TX_BUSY;
 		}
@@ -759,7 +795,6 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 		return NETDEV_TX_OK;
 	}
 
-	dev_consume_skb_any(skb);
 	dev_sw_netstats_tx_add(dev, 1, pkt_len);
 	if (nr_frag_segs) {
 		atomic64_inc(&priv->sw_stats.tx_sg_pkts);
@@ -767,7 +802,8 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 	}
 
 	pfe_eth_reap_tx_and_post(priv,
-				 max_t(int, PFE_ETH_TX_FREE_MAX, (int)(1 + nr_frag_segs)),
+				 max_t(int, PFE_ETH_TX_FREE_MAX,
+				       (int)(head_descs + nr_frag_segs)),
 				 PFE_TX_STOP_THRES, false, true);
 	return NETDEV_TX_OK;
 }
@@ -798,52 +834,48 @@ static void pfe_eth_tx_timeout(struct net_device *dev, unsigned int txqueue)
 }
 
 /*
- * 6-bit CRC-free hash over a MAC address, ported unchanged from the
- * vendor's pfe_eth_get_hash(): XOR-folds each 6-bit group of the 48-bit
- * address together. The result selects one bit of the GEMAC's 64-bit
- * hash register (gemac_set_hash()) -- this is the hardware's multicast
- * (and overflow-unicast) address filter, not a general-purpose hash.
+ * Standard Cadence/Mindspeed GEMAC 6-bit MAC address hash index (0..63):
+ * XOR-folds the eight 6-bit slices of the 48-bit MAC address to select one
+ * bit in the GEMAC's 64-bit hash register (gemac_set_hash()).
  */
-static int pfe_eth_get_hash(const u8 *addr)
+static unsigned int pfe_eth_get_hash(const u8 *addr)
 {
-	u8 temp1, temp2, temp3, temp4, temp5, temp6, temp7, temp8;
+	u64 val = get_unaligned_le48(addr);
+	unsigned int hash = 0;
+	int i;
 
-	temp1 = addr[0] ^ addr[1] ^ addr[2] ^ addr[3] ^ addr[4] ^ addr[5];
-	temp2 = ((temp1 & 0x01) << 5) | ((temp1 & 0x02) << 3) |
-		((temp1 & 0x04) << 1) | ((temp1 & 0x08) >> 1) |
-		((temp1 & 0x10) >> 3) | ((temp1 & 0x20) >> 5);
-	temp3 = (temp2 & 0x3f);
-	temp4 = (temp1 >> 6) & 0x03;
-	temp5 = (temp4 << 4) | (temp4 << 2) | temp4;
-	temp6 = temp3 ^ temp5;
-	temp7 = ((temp6 & 0x01) << 5) | ((temp6 & 0x02) << 3) |
-		((temp6 & 0x04) << 1) | ((temp6 & 0x08) >> 1) |
-		((temp6 & 0x10) >> 3) | ((temp6 & 0x20) >> 5);
-	temp8 = temp7 & 0x3f;
-	return temp1 ^ temp2 ^ temp3 ^ temp4 ^ temp5 ^ temp6 ^ temp7 ^ temp8;
+	for (i = 0; i < 8; i++) {
+		hash ^= val & 0x3f;
+		val >>= 6;
+	}
+	return hash;
+}
+
+static void pfe_eth_hash_add_addr(MAC_ADDR *hash_addr, const u8 *addr)
+{
+	unsigned int bit = pfe_eth_get_hash(addr);
+
+	if (bit < 32)
+		hash_addr->bottom |= BIT(bit);
+	else
+		hash_addr->top |= BIT(bit - 32);
 }
 
 /*
- * .ndo_set_rx_mode -- ported from the vendor's pfe_eth_set_multi(). Without
- * this, the GEMAC's multicast filter stays in the disabled state
- * pfe_gemac_init() leaves it in at probe time and never gets enabled, no
- * matter what multicast groups the stack joins. IPv6 depends on this far
- * more than IPv4 does: Neighbor Discovery and Router Advertisement are
- * multicast-only (solicited-node ff02::1:ffXX:XXXX / MAC 33:33:ffXX:XXXX,
- * all-nodes ff02::1), so without a working hash filter, neighbor/router
- * resolution over IPv6 depends entirely on stale cache entries or timing
- * luck instead of actually working.
+ * .ndo_set_rx_mode -- configures promiscuous, multicast hash filter, and
+ * secondary unicast address slots/hash overflow on the GEMAC.
  */
 static void pfe_eth_set_multi(struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 	struct netdev_hw_addr *ha;
-	MAC_ADDR hash_addr;
+	MAC_ADDR hash_addr = { .bottom = 0, .top = 0 };
 	MAC_ADDR spec_addr;
 	MAC_ADDR zero_addr = { .bottom = 0, .top = 0 };
 	unsigned long flags;
+	bool uc_hash_needed = false;
 	int programmed_uc = 0;
-	int result, slot;
+	int slot;
 
 	spin_lock_irqsave(&priv->lock, flags);
 
@@ -852,44 +884,38 @@ static void pfe_eth_set_multi(struct net_device *dev)
 	else
 		gemac_disable_copy_all(priv->EMAC_baseaddr);
 
-	if (dev->flags & IFF_ALLMULTI) {
-		/* Hash-match every multicast address. */
-		hash_addr.bottom = 0xFFFFFFFF;
-		hash_addr.top = 0xFFFFFFFF;
-		gemac_set_hash(priv->EMAC_baseaddr, &hash_addr);
-		gemac_enable_multicast(priv->EMAC_baseaddr);
-	} else if (netdev_mc_count(dev)) {
-		hash_addr.bottom = 0;
-		hash_addr.top = 0;
-
-		netdev_for_each_mc_addr(ha, dev) {
-			result = pfe_eth_get_hash(ha->addr);
-			if (result < 0 || result >= EMAC_HASH_REG_BITS)
-				continue;
-			if (result < 32)
-				hash_addr.bottom |= BIT(result);
-			else
-				hash_addr.top |= BIT(result - 32);
-		}
-		gemac_set_hash(priv->EMAC_baseaddr, &hash_addr);
-		gemac_enable_multicast(priv->EMAC_baseaddr);
-	} else {
-		gemac_disable_multicast(priv->EMAC_baseaddr);
-	}
-
 	netdev_for_each_uc_addr(ha, dev) {
-		if (programmed_uc >= EMAC_SPEC_ADDR_MAX - 1)
-			break;
-		spec_addr.bottom = get_unaligned_le32(ha->addr);
-		spec_addr.top = get_unaligned_le16(ha->addr + 4);
-		gemac_set_laddrN(priv->EMAC_baseaddr, &spec_addr, programmed_uc + 2);
-		programmed_uc++;
+		if (programmed_uc < EMAC_SPEC_ADDR_MAX - 1) {
+			spec_addr.bottom = get_unaligned_le32(ha->addr);
+			spec_addr.top = get_unaligned_le16(ha->addr + 4);
+			gemac_set_laddrN(priv->EMAC_baseaddr, &spec_addr,
+					 programmed_uc + 2);
+			programmed_uc++;
+		} else {
+			pfe_eth_hash_add_addr(&hash_addr, ha->addr);
+			uc_hash_needed = true;
+		}
 	}
 
 	for (slot = programmed_uc + 2; slot <= EMAC_SPEC_ADDR_MAX; slot++)
 		gemac_set_laddrN(priv->EMAC_baseaddr, &zero_addr, slot);
 
-	if (netdev_uc_count(dev) > EMAC_SPEC_ADDR_MAX - 1)
+	if (dev->flags & IFF_ALLMULTI) {
+		hash_addr.bottom = 0xFFFFFFFF;
+		hash_addr.top = 0xFFFFFFFF;
+		gemac_set_hash(priv->EMAC_baseaddr, &hash_addr);
+		gemac_enable_multicast(priv->EMAC_baseaddr);
+	} else if (netdev_mc_count(dev)) {
+		netdev_for_each_mc_addr(ha, dev)
+			pfe_eth_hash_add_addr(&hash_addr, ha->addr);
+		gemac_set_hash(priv->EMAC_baseaddr, &hash_addr);
+		gemac_enable_multicast(priv->EMAC_baseaddr);
+	} else {
+		gemac_set_hash(priv->EMAC_baseaddr, &hash_addr);
+		gemac_disable_multicast(priv->EMAC_baseaddr);
+	}
+
+	if (uc_hash_needed)
 		gemac_enable_unicast(priv->EMAC_baseaddr);
 	else
 		gemac_disable_unicast(priv->EMAC_baseaddr);
@@ -900,16 +926,10 @@ static void pfe_eth_set_multi(struct net_device *dev)
 static int pfe_eth_set_features(struct net_device *dev, netdev_features_t features)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
-	unsigned long flags;
 
 	if (!netif_running(dev))
 		return 0;
-	spin_lock_irqsave(&priv->lock, flags);
-	if (features & NETIF_F_RXCSUM)
-		gemac_enable_rx_checksum_offload(priv->EMAC_baseaddr);
-	else
-		gemac_disable_rx_checksum_offload(priv->EMAC_baseaddr);
-	spin_unlock_irqrestore(&priv->lock, flags);
+	pfe_eth_apply_rxcsum_feature(priv, features);
 	return 0;
 }
 
@@ -1184,8 +1204,10 @@ static int pfe_eth_probe_gem(struct pfe *pfe, struct device_node *np, unsigned i
 			eth_hw_addr_random(dev);
 	}
 
+	pfe_gem_netdev[id] = dev;
 	rc = register_netdev(dev);
 	if (rc) {
+		pfe_gem_netdev[id] = NULL;
 		dev_err(pfe->dev, "register_netdev() failed for gem%u: %d\n", id, rc);
 		of_node_put(priv->of_node);
 		free_netdev(dev);
@@ -1195,7 +1217,6 @@ static int pfe_eth_probe_gem(struct pfe *pfe, struct device_node *np, unsigned i
 	dev_info(pfe->dev, "gem%u registered as %s (phy-mode %s)\n",
 		 id, dev->name, phy_modes(priv->phy_mode));
 
-	pfe_gem_netdev[id] = dev;
 	return 0;
 }
 

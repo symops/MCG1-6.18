@@ -66,6 +66,7 @@ struct pfe_hif_rx_buf {
 	void *pkt;
 	struct page *page;
 	dma_addr_t dma;
+	unsigned int page_offset;
 };
 
 struct hif_desc_sw {

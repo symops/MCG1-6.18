@@ -5,6 +5,7 @@
  */
 
 #include <linux/cache.h>
+#include <linux/dma-mapping.h>
 #include <linux/kernel.h>
 #include <linux/netdevice.h>
 #include <linux/rcupdate.h>
@@ -103,9 +104,23 @@ unsigned int hif_lib_tx_pending(struct hif_client_s *client)
 	return pending;
 }
 
+static void hif_lib_unmap_head_segs(struct device *dma_dev,
+				    const struct pfe_tx_sg_seg *segs,
+				    unsigned int count)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		if (!dma_mapping_error(dma_dev, segs[i].dma))
+			dma_unmap_single(dma_dev, segs[i].dma, segs[i].len,
+					 DMA_TO_DEVICE);
+	}
+}
+
 /*
- * Prepend struct hif_hdr onto head_data, DMA-map the linear head, and enqueue
- * all scatter-gather segments directly into the HIF TX descriptor ring.
+ * Prepend struct hif_hdr onto head_data, DMA-map the linear head (splitting into
+ * PFE_HIF_MAX_BD_LEN chunks if needed), and enqueue all scatter-gather segments
+ * directly into the HIF TX descriptor ring.
  */
 int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 			void *head_data, unsigned int head_len,
@@ -115,48 +130,63 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 {
 	struct pfe_hif *hif;
 	struct pfe_tx_sg_seg segs[PFE_TX_MAX_SG_DESCS];
-	unsigned int nr_descs = 1 + nr_frags;
-	unsigned int i;
+	unsigned int nr_head_segs = 0;
+	unsigned int nr_descs;
+	unsigned int rem, i;
+	u8 *ptr;
 	int rc;
 
-	if (unlikely(!client || !client->pfe ||
-		     client->id < 0 || client->id >= HIF_CLIENTS_MAX ||
-		     nr_descs > PFE_TX_MAX_SG_DESCS))
+	if (unlikely(!client || !client->pfe || !head_data ||
+		     client->id < 0 || client->id >= HIF_CLIENTS_MAX))
 		return -EINVAL;
 
 	hif = &client->pfe->hif;
 	head_data -= sizeof(struct hif_hdr);
 	head_len += sizeof(struct hif_hdr);
-	if (unlikely(head_len > PFE_HIF_MAX_BD_LEN))
+
+	nr_descs = DIV_ROUND_UP(head_len, PFE_HIF_MAX_BD_LEN) + nr_frags;
+	if (unlikely(nr_descs > PFE_TX_MAX_SG_DESCS))
 		return -EINVAL;
 
 	hif_hdr_write(head_data, client->id, qno, client_ctrl);
 
-	segs[0].dma = dma_map_single(hif->dev, head_data, head_len, DMA_TO_DEVICE);
-	if (unlikely(dma_mapping_error(hif->dev, segs[0].dma)))
-		return -ENOMEM;
-	segs[0].len = head_len;
-	segs[0].map_type = PFE_TX_MAP_SINGLE;
+	ptr = head_data;
+	rem = head_len;
+	while (rem > 0) {
+		unsigned int chunk = min_t(unsigned int, rem, PFE_HIF_MAX_BD_LEN);
+
+		segs[nr_head_segs].dma = dma_map_single(hif->dev, ptr, chunk,
+							DMA_TO_DEVICE);
+		if (unlikely(dma_mapping_error(hif->dev, segs[nr_head_segs].dma))) {
+			hif_lib_unmap_head_segs(hif->dev, segs, nr_head_segs);
+			return -ENOMEM;
+		}
+		segs[nr_head_segs].len = chunk;
+		segs[nr_head_segs].map_type = PFE_TX_MAP_SINGLE;
+		nr_head_segs++;
+		ptr += chunk;
+		rem -= chunk;
+	}
 
 	for (i = 0; i < nr_frags; i++)
-		segs[i + 1] = frag_segs[i];
+		segs[nr_head_segs + i] = frag_segs[i];
 
 	spin_lock_bh(&hif->tx_lock);
 	if (unlikely(!test_bit(client->id, &hif->client_active))) {
 		spin_unlock_bh(&hif->tx_lock);
-		dma_unmap_single(hif->dev, segs[0].dma, segs[0].len, DMA_TO_DEVICE);
+		hif_lib_unmap_head_segs(hif->dev, segs, nr_head_segs);
 		return -ENODEV;
 	}
-
-	if (skb)
-		skb_tx_timestamp(skb);
 
 	rc = __hif_xmit_pkt_sg(hif, client->id, segs, nr_descs, skb);
 	if (unlikely(rc)) {
 		spin_unlock_bh(&hif->tx_lock);
-		dma_unmap_single(hif->dev, segs[0].dma, segs[0].len, DMA_TO_DEVICE);
+		hif_lib_unmap_head_segs(hif->dev, segs, nr_head_segs);
 		return rc;
 	}
+
+	if (skb)
+		skb_tx_timestamp(skb);
 
 	/* Account the exact skb->len that __hif_tx_done_process() will complete. */
 	if (dev && skb)

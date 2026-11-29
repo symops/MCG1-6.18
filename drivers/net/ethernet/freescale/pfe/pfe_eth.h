@@ -16,6 +16,7 @@
 #define _PFE_ETH_H_
 
 #include <linux/atomic.h>
+#include <linux/if_ether.h>
 #include <linux/mii.h>
 #include <linux/netdevice.h>
 #include <linux/phy.h>
@@ -30,6 +31,34 @@
 #define EMAC_RXQ_DEPTH		HIF_RX_DESC_NT
 #define PFE_GEM_MAX		3
 #define EMAC_MDIO_TIMEOUT	1000
+
+#ifndef PFE_ETH_TXQ
+#define PFE_ETH_TXQ		0
+#endif
+
+#ifndef PFE_ETH_TX_FREE_MAX
+#define PFE_ETH_TX_FREE_MAX	64
+#endif
+
+#ifndef PFE_TX_STOP_THRES
+#define PFE_TX_STOP_THRES	32
+#endif
+
+#ifndef PFE_TX_WAKE_THRES
+#define PFE_TX_WAKE_THRES	128
+#endif
+
+#ifndef PFE_TX_MIN_HEADLEN
+#define PFE_TX_MIN_HEADLEN	ETH_HLEN
+#endif
+
+#ifndef EMAC_HASH_REG_BITS
+#define EMAC_HASH_REG_BITS	64
+#endif
+
+#ifndef EMAC_SPEC_ADDR_MAX
+#define EMAC_SPEC_ADDR_MAX	4
+#endif
 
 struct pfe_eth_sw_stats {
 	atomic64_t tx_sg_pkts;

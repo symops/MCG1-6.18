@@ -139,18 +139,24 @@ static void pfe_hif_release_tx_buffers(struct pfe_hif *hif)
 static int pfe_hif_rx_buf_alloc(struct page_pool *pool,
 				struct pfe_hif_rx_buf *buf, bool napi_ctx)
 {
+	unsigned int offset;
 	struct page *page;
 	dma_addr_t dma;
 
-	page = napi_ctx ? page_pool_dev_alloc_frag(pool, &buf->pkt, PFE_BUF_SIZE)
-			: page_pool_alloc_frag(pool, &buf->pkt, PFE_BUF_SIZE, GFP_KERNEL);
-	if (unlikely(!page || !buf->pkt))
+	page = napi_ctx ? page_pool_dev_alloc_frag(pool, &offset, PFE_BUF_SIZE)
+			: page_pool_alloc_frag(pool, &offset, PFE_BUF_SIZE, GFP_KERNEL);
+	if (unlikely(!page))
 		return -ENOMEM;
 
-	dma = page_pool_get_dma_addr(page) +
-	      ((unsigned long)buf->pkt - (unsigned long)page_address(page)) +
-	      PFE_PKT_HEADROOM;
+	dma = page_pool_get_dma_addr(page) + offset + PFE_PKT_HEADROOM;
+	if (unlikely(upper_32_bits(dma))) {
+		page_pool_put_full_page(pool, page, napi_ctx);
+		return -EIO;
+	}
+
 	buf->page = page;
+	buf->page_offset = offset;
+	buf->pkt = (u8 *)page_address(page) + offset + PFE_PKT_HEADROOM;
 	buf->dma = dma;
 	return 0;
 }
@@ -264,16 +270,14 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 			     len > pfe_pkt_size))
 			goto drop_rearm;
 
-		dma_sync_single_for_cpu(hif->dev, rx_buf->dma, len,
-					DMA_FROM_DEVICE);
+		dma_sync_single_range_for_cpu(hif->dev,
+					      page_pool_get_dma_addr(rx_buf->page),
+					      rx_buf->page_offset + PFE_PKT_HEADROOM,
+					      len, DMA_FROM_DEVICE);
 		pkt_hdr = (struct hif_hdr *)rx_buf->pkt;
 		cid = pkt_hdr->client_id;
 		if (unlikely(cid >= HIF_CLIENTS_MAX ||
 			     !test_bit(cid, &hif->client_active)))
-			goto drop_rearm;
-
-		client = READ_ONCE(pfe->hif_client[cid]);
-		if (unlikely(!client || !client->rx_pkt))
 			goto drop_rearm;
 
 		client_ctrl = ((u32)pkt_hdr->client_ctrl1 << 16) | pkt_hdr->client_ctrl;
@@ -287,12 +291,23 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 			     offset + pkt_len > SKB_WITH_OVERHEAD(PFE_BUF_SIZE)))
 			goto drop_rearm;
 
-		/* Allocate replacement fragment before passing ownership to client. */
-		if (unlikely(pfe_hif_rx_buf_alloc(hif->rx_pool, &new_buf, true)))
+		rcu_read_lock();
+		client = READ_ONCE(pfe->hif_client[cid]);
+		if (unlikely(!client || !client->rx_pkt)) {
+			rcu_read_unlock();
 			goto drop_rearm;
+		}
 
-		client->rx_pkt(client->priv, rx_buf->pkt - PFE_PKT_HEADROOM,
+		/* Allocate replacement fragment before passing ownership to client. */
+		if (unlikely(pfe_hif_rx_buf_alloc(hif->rx_pool, &new_buf, true))) {
+			rcu_read_unlock();
+			goto drop_rearm;
+		}
+
+		client->rx_pkt(client->priv, (u8 *)rx_buf->pkt - PFE_PKT_HEADROOM,
 			       pkt_len, offset, client_ctrl);
+		rcu_read_unlock();
+
 		*rx_buf = new_buf;
 		WRITE_ONCE(hif->napi_counters[NAPI_PACKET_COUNT],
 			   READ_ONCE(hif->napi_counters[NAPI_PACKET_COUNT]) + 1);
@@ -301,8 +316,10 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget)
 drop_rearm:
 		WRITE_ONCE(hif->napi_counters[NAPI_CLIENT_DROP_COUNT],
 			   READ_ONCE(hif->napi_counters[NAPI_CLIENT_DROP_COUNT]) + 1);
-		dma_sync_single_for_device(hif->dev, rx_buf->dma, pfe_pkt_size,
-					   DMA_FROM_DEVICE);
+		dma_sync_single_range_for_device(hif->dev,
+						 page_pool_get_dma_addr(rx_buf->page),
+						 rx_buf->page_offset + PFE_PKT_HEADROOM,
+						 pfe_pkt_size, DMA_FROM_DEVICE);
 
 program_desc:
 		writel((u32)rx_buf->dma, &desc->data);
@@ -444,6 +461,9 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 		return -EBUSY;
 
 	for (i = 0; i < nr_descs; i++) {
+		if (unlikely(segs[i].len == 0 ||
+			     segs[i].len > PFE_HIF_MAX_BD_LEN))
+			return -EINVAL;
 		if (unlikely(upper_32_bits(segs[i].dma))) {
 			WARN_ON_ONCE(1);
 			return -EIO;
@@ -525,8 +545,8 @@ void hif_process_client_req(struct pfe_hif *hif, int req, int data1)
 		spin_lock_irqsave(&hif->irq_lock, flags);
 		clear_bit(id, &hif->tx_irq_clients);
 		if (likely(hif->started) && !hif->tx_irq_clients)
-			writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_TXPKT_INT,
-				       HIF_INT_ENABLE);
+			writel(readl_relaxed(HIF_INT_ENABLE) & ~HIF_TXPKT_INT,
+			       HIF_INT_ENABLE);
 		spin_unlock_irqrestore(&hif->irq_lock, flags);
 		break;
 
@@ -552,8 +572,7 @@ void pfe_hif_request_tx_irq(struct pfe_hif *hif, unsigned int client_id)
 		 * hif_active_int_mask() upon napi_complete_done().
 		 */
 		if (int_enable & HIF_RXPKT_INT)
-			writel_relaxed(int_enable | HIF_TXPKT_INT,
-				       HIF_INT_ENABLE);
+			writel(int_enable | HIF_TXPKT_INT, HIF_INT_ENABLE);
 	}
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 }
@@ -568,8 +587,8 @@ void pfe_hif_release_tx_irq(struct pfe_hif *hif, unsigned int client_id)
 	spin_lock_irqsave(&hif->irq_lock, flags);
 	clear_bit(client_id, &hif->tx_irq_clients);
 	if (likely(hif->started) && !hif->tx_irq_clients)
-		writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_TXPKT_INT,
-			       HIF_INT_ENABLE);
+		writel(readl_relaxed(HIF_INT_ENABLE) & ~HIF_TXPKT_INT,
+		       HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 }
 
@@ -595,10 +614,10 @@ static int pfe_hif_rx_poll(struct napi_struct *napi, int budget)
 		if (napi_complete_done(napi, work_done)) {
 			spin_lock_irqsave(&hif->irq_lock, flags);
 			if (likely(hif->started))
-				writel_relaxed((readl_relaxed(HIF_INT_ENABLE) &
-						~HIF_INT_ALL_MASK) |
-					       hif_active_int_mask(hif),
-					       HIF_INT_ENABLE);
+				writel((readl_relaxed(HIF_INT_ENABLE) &
+					~HIF_INT_ALL_MASK) |
+				       hif_active_int_mask(hif),
+				       HIF_INT_ENABLE);
 			spin_unlock_irqrestore(&hif->irq_lock, flags);
 		}
 	} else {
@@ -631,8 +650,8 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 		return IRQ_NONE;
 	}
 
-	writel_relaxed(active, HIF_INT_SRC);
-	writel_relaxed(int_enable & ~HIF_INT_ALL_MASK, HIF_INT_ENABLE);
+	writel(active, HIF_INT_SRC);
+	writel(int_enable & ~HIF_INT_ALL_MASK, HIF_INT_ENABLE);
 	spin_unlock(&hif->irq_lock);
 
 	if (active & HIF_TXPKT_INT)
@@ -686,8 +705,8 @@ int pfe_hif_init(struct pfe *pfe)
 	gpi_enable(HGPI_BASE_ADDR);
 	spin_lock_irqsave(&hif->irq_lock, flags);
 	hif->started = 0;
-	writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_ALL_MASK,
-		       HIF_INT_ENABLE);
+	writel(readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_ALL_MASK,
+	       HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
 	err = devm_request_irq(pfe->dev, hif->irq, hif_isr, 0, "pfe_hif", hif);
@@ -712,8 +731,8 @@ int pfe_hif_init(struct pfe *pfe)
 	hif_tx_enable();
 	spin_lock_irqsave(&hif->irq_lock, flags);
 	hif->started = 1;
-	writel_relaxed((readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_ALL_MASK) |
-		       hif_active_int_mask(hif), HIF_INT_ENABLE);
+	writel((readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_ALL_MASK) |
+	       hif_active_int_mask(hif), HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 	return 0;
 
@@ -737,8 +756,8 @@ void pfe_hif_exit(struct pfe *pfe)
 
 	spin_lock_irqsave(&hif->irq_lock, flags);
 	hif->started = 0;
-	writel_relaxed(readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_ALL_MASK,
-		       HIF_INT_ENABLE);
+	writel(readl_relaxed(HIF_INT_ENABLE) & ~HIF_INT_ALL_MASK,
+	       HIF_INT_ENABLE);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
 	gpi_disable(HGPI_BASE_ADDR);
