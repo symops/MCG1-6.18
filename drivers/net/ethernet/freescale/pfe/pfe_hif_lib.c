@@ -73,19 +73,6 @@ int hif_lib_client_unregister(struct hif_client_s *client)
 	return 0;
 }
 
-/*
- * Write the 6-byte struct hif_hdr directly into the headroom ahead of the
- * payload so the HIF DMA engine reads header + packet as one contiguous segment.
- */
-static inline void hif_hdr_write(struct hif_hdr *pkt_hdr, unsigned int client_id,
-				  unsigned int qno, u32 client_ctrl)
-{
-	pkt_hdr->client_id = client_id;
-	pkt_hdr->qNo = qno;
-	pkt_hdr->client_ctrl = client_ctrl & 0xFFFF;
-	pkt_hdr->client_ctrl1 = client_ctrl >> 16;
-}
-
 unsigned int hif_lib_tx_avail(struct hif_client_s *client)
 {
 	struct pfe_hif *hif;
@@ -118,88 +105,52 @@ unsigned int hif_lib_tx_pending(struct hif_client_s *client)
 	return pending;
 }
 
-static void hif_lib_unmap_head_segs(struct device *dma_dev,
-				    const struct pfe_tx_sg_seg *segs,
-				    unsigned int count)
-{
-	unsigned int i;
-
-	for (i = 0; i < count; i++)
-		dma_unmap_single(dma_dev, segs[i].dma, segs[i].len,
-				 DMA_TO_DEVICE);
-}
-
 /*
- * Prepend struct hif_hdr onto head_data, DMA-map the linear head (splitting into
- * PFE_HIF_MAX_BD_LEN chunks if needed), and enqueue all scatter-gather segments
- * directly into the HIF TX descriptor ring.
+ * Enqueue pre-mapped scatter-gather segments directly into the HIF TX
+ * descriptor ring and account BQL under tx_clean_lock -> hif->tx_lock.
  */
-int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
-			void *head_data, unsigned int head_len,
-			const struct pfe_tx_sg_seg *frag_segs,
-			unsigned int nr_frags, u32 client_ctrl,
+int hif_lib_xmit_pkt_sg(struct hif_client_s *client,
+			const struct pfe_tx_sg_seg *segs,
+			unsigned int nr_segs,
 			struct sk_buff *skb, struct net_device *dev)
 {
 	struct pfe_hif *hif;
-	struct pfe_tx_sg_seg segs[PFE_TX_MAX_SG_DESCS];
-	unsigned int nr_head_segs = 0;
-	unsigned int nr_descs;
 	unsigned int skb_len = skb ? skb->len : 0;
-	unsigned int rem, i;
-	u8 *ptr;
+	unsigned int i;
 	int rc;
 
-	if (unlikely(!client || !client->pfe || !head_data ||
+	if (unlikely(!client || !client->pfe || !segs ||
+		     !nr_segs || nr_segs > PFE_TX_MAX_SG_DESCS ||
 		     client->id != PFE_CL_GEM0))
 		return -EINVAL;
 
 	hif = &client->pfe->hif;
-	head_data -= sizeof(struct hif_hdr);
-	head_len += sizeof(struct hif_hdr);
-
-	nr_descs = DIV_ROUND_UP(head_len, PFE_HIF_MAX_BD_LEN) + nr_frags;
-	if (unlikely(nr_descs > PFE_TX_MAX_SG_DESCS))
-		return -EINVAL;
-
-	hif_hdr_write(head_data, client->id, qno, client_ctrl);
-
-	ptr = head_data;
-	rem = head_len;
-	while (rem > 0) {
-		unsigned int chunk = min_t(unsigned int, rem, PFE_HIF_MAX_BD_LEN);
-
-		segs[nr_head_segs].dma = dma_map_single(hif->dev, ptr, chunk,
-							DMA_TO_DEVICE);
-		if (unlikely(dma_mapping_error(hif->dev, segs[nr_head_segs].dma))) {
-			hif_lib_unmap_head_segs(hif->dev, segs, nr_head_segs);
-			return -ENOMEM;
-		}
-		segs[nr_head_segs].len = chunk;
-		segs[nr_head_segs].map_type = PFE_TX_MAP_SINGLE;
-		nr_head_segs++;
-		ptr += chunk;
-		rem -= chunk;
-	}
-
-	for (i = 0; i < nr_frags; i++)
-		segs[nr_head_segs + i] = frag_segs[i];
 
 	/*
 	 * Follow lock hierarchy: tx_clean_lock -> hif->tx_lock.
-	 * Account netdev_sent_queue() before publishing the descriptor so an
-	 * immediate TX completion on another CPU cannot call
-	 * netdev_completed_queue() ahead of netdev_sent_queue().
+	 * Validate ring space and client state BEFORE accounting BQL so an
+	 * -EBUSY / -ENODEV rejection never perturbs netdev_sent_queue().
 	 */
 	if (client->tx_clean_lock)
 		spin_lock_bh(client->tx_clean_lock);
 	spin_lock_bh(&hif->tx_lock);
 
 	if (unlikely(!test_bit(PFE_CL_GEM0, &hif->client_active))) {
-		spin_unlock_bh(&hif->tx_lock);
-		if (client->tx_clean_lock)
-			spin_unlock_bh(client->tx_clean_lock);
-		hif_lib_unmap_head_segs(hif->dev, segs, nr_head_segs);
-		return -ENODEV;
+		rc = -ENODEV;
+		goto err_unlock;
+	}
+	if (unlikely(hif->TxAvail < nr_segs)) {
+		rc = -EBUSY;
+		goto err_unlock;
+	}
+	for (i = 0; i < nr_segs; i++) {
+		if (unlikely(!segs[i].len ||
+			     segs[i].len > BD_CTRL_BUFLEN_MASK ||
+			     upper_32_bits(segs[i].dma) ||
+			     upper_32_bits(segs[i].dma + segs[i].len - 1))) {
+			rc = -EINVAL;
+			goto err_unlock;
+		}
 	}
 
 	if (dev && skb) {
@@ -207,15 +158,11 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 		netdev_sent_queue(dev, skb_len);
 	}
 
-	rc = __hif_xmit_pkt_sg(hif, client->id, segs, nr_descs, skb);
+	rc = __hif_xmit_pkt_sg(hif, client->id, segs, nr_segs, skb);
 	if (unlikely(rc)) {
 		if (dev && skb)
 			netdev_completed_queue(dev, 1, skb_len);
-		spin_unlock_bh(&hif->tx_lock);
-		if (client->tx_clean_lock)
-			spin_unlock_bh(client->tx_clean_lock);
-		hif_lib_unmap_head_segs(hif->dev, segs, nr_head_segs);
-		return rc;
+		goto err_unlock;
 	}
 
 	spin_unlock_bh(&hif->tx_lock);
@@ -223,6 +170,12 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 		spin_unlock_bh(client->tx_clean_lock);
 
 	return 0;
+
+err_unlock:
+	spin_unlock_bh(&hif->tx_lock);
+	if (client->tx_clean_lock)
+		spin_unlock_bh(client->tx_clean_lock);
+	return rc;
 }
 
 int pfe_hif_lib_init(struct pfe *pfe)

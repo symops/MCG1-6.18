@@ -13,6 +13,7 @@
 #include <linux/netdevice.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 #include <net/page_pool/helpers.h>
 
 #include "pfe_hw_lib.h"
@@ -118,6 +119,8 @@ struct pfe_hif {
 	struct pfe_rx_sw_desc *rx_sw_desc;
 	struct page_pool *rx_pool;
 	bool rx_drop_multi_bd;
+	bool rx_oom_stalled;
+	struct delayed_work rx_oom_work;
 
 	struct hif_desc *TxBase;
 	u32 TxRingSize;

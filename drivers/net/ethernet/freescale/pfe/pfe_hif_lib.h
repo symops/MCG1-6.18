@@ -6,6 +6,7 @@
 #ifndef _PFE_HIF_LIB_H_
 #define _PFE_HIF_LIB_H_
 
+#include <linux/skbuff.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 
@@ -14,7 +15,6 @@
 struct pfe;
 struct page;
 struct net_device;
-struct sk_buff;
 struct pfe_tx_sg_seg;
 
 enum {
@@ -42,6 +42,7 @@ enum {
 #define PFE_BUF_SIZE		2048	/* headroom + pkt size + skb shared info */
 #define PFE_PKT_HEADROOM	128
 #define PFE_PKT_SIZE		1544
+#define PFE_RX_MAX_DMA_LEN	(PFE_BUF_SIZE - SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
 
 struct hif_client_s {
 	int id;
@@ -60,14 +61,28 @@ struct hif_client_s {
 extern unsigned int pfe_pkt_size;
 extern unsigned int pfe_pkt_headroom;
 
+/*
+ * Write the 6-byte struct hif_hdr directly into the headroom ahead of
+ * @head_data so the HIF DMA engine reads header + packet as one segment.
+ */
+static inline void hif_lib_prepare_hdr(void *head_data, unsigned int client_id,
+				       unsigned int qno, u32 client_ctrl)
+{
+	struct hif_hdr *pkt_hdr = head_data - sizeof(struct hif_hdr);
+
+	pkt_hdr->client_id = client_id;
+	pkt_hdr->qNo = qno;
+	pkt_hdr->client_ctrl = client_ctrl & 0xFFFF;
+	pkt_hdr->client_ctrl1 = client_ctrl >> 16;
+}
+
 int hif_lib_client_register(struct hif_client_s *client);
 int hif_lib_client_unregister(struct hif_client_s *client);
 unsigned int hif_lib_tx_avail(struct hif_client_s *client);
 unsigned int hif_lib_tx_pending(struct hif_client_s *client);
-int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
-			void *head_data, unsigned int head_len,
-			const struct pfe_tx_sg_seg *frag_segs,
-			unsigned int nr_frags, u32 client_ctrl,
+int hif_lib_xmit_pkt_sg(struct hif_client_s *client,
+			const struct pfe_tx_sg_seg *segs,
+			unsigned int nr_segs,
 			struct sk_buff *skb, struct net_device *dev);
 int pfe_hif_lib_init(struct pfe *pfe);
 void pfe_hif_lib_exit(struct pfe *pfe);

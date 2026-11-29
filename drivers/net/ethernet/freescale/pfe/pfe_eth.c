@@ -32,7 +32,6 @@
 #include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/of_mdio.h>
-#include <linux/of_net.h>
 #include <linux/phy.h>
 #include <linux/skbuff.h>
 #include <linux/string.h>
@@ -283,14 +282,20 @@ static void pfe_eth_adjust_link(struct net_device *dev)
 static int pfe_phy_init(struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
+	struct device_node *phy_np;
 	struct phy_device *phydev;
 
 	priv->oldlink = 0;
 	priv->oldspeed = SPEED_UNKNOWN;
 	priv->oldduplex = DUPLEX_UNKNOWN;
 
-	phydev = of_phy_connect(dev, priv->of_node, &pfe_eth_adjust_link,
+	phy_np = of_parse_phandle(priv->of_node, "phy-handle", 0);
+	if (!phy_np)
+		return -ENODEV;
+
+	phydev = of_phy_connect(dev, phy_np, &pfe_eth_adjust_link,
 				0, priv->phy_mode);
+	of_node_put(phy_np);
 	if (!phydev)
 		return -ENODEV;
 
@@ -323,6 +328,8 @@ static void pfe_gemac_init(struct pfe_eth_priv_s *priv)
 		.speed = SPEED_1000M,
 		.duplex = DUP_FULL,
 	};
+
+	lockdep_assert_held(&priv->lock);
 
 	if (phy_interface_mode_is_rgmii(priv->phy_mode))
 		cfg.mode = RGMII;
@@ -542,16 +549,23 @@ static void pfe_eth_class_register_port(struct pfe_eth_priv_s *priv)
 	}
 }
 
+static void pfe_eth_apply_rxcsum_feature_locked(struct pfe_eth_priv_s *priv,
+						netdev_features_t features)
+{
+	lockdep_assert_held(&priv->lock);
+	if (features & NETIF_F_RXCSUM)
+		gemac_enable_rx_checksum_offload(priv->EMAC_baseaddr);
+	else
+		gemac_disable_rx_checksum_offload(priv->EMAC_baseaddr);
+}
+
 static void pfe_eth_apply_rxcsum_feature(struct pfe_eth_priv_s *priv,
 					 netdev_features_t features)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&priv->lock, flags);
-	if (features & NETIF_F_RXCSUM)
-		gemac_enable_rx_checksum_offload(priv->EMAC_baseaddr);
-	else
-		gemac_disable_rx_checksum_offload(priv->EMAC_baseaddr);
+	pfe_eth_apply_rxcsum_feature_locked(priv, features);
 	spin_unlock_irqrestore(&priv->lock, flags);
 }
 
@@ -559,6 +573,7 @@ static int pfe_eth_open(struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 	struct hif_client_s *client = &priv->client;
+	unsigned long flags;
 	MAC_ADDR addr;
 	int rc;
 
@@ -595,12 +610,15 @@ static int pfe_eth_open(struct net_device *dev)
 		return rc;
 	}
 
-	pfe_gemac_init(priv);
-	pfe_eth_apply_rxcsum_feature(priv, dev->features);
-
 	addr.bottom = get_unaligned_le32(dev->dev_addr);
 	addr.top = get_unaligned_le16(dev->dev_addr + 4);
+
+	spin_lock_irqsave(&priv->lock, flags);
+	pfe_gemac_init(priv);
+	pfe_eth_apply_rxcsum_feature_locked(priv, dev->features);
 	gemac_set_laddrN(priv->EMAC_baseaddr, &addr, 1);
+	spin_unlock_irqrestore(&priv->lock, flags);
+
 	pfe_eth_class_register_port(priv);
 	pfe_eth_start(priv);
 
@@ -629,10 +647,15 @@ static int pfe_eth_close(struct net_device *dev)
 	spin_unlock_bh(&priv->tx_clean_lock);
 
 	netif_tx_disable(dev);
-	pfe_eth_stop(priv);
 
+	/*
+	 * Stop and disconnect PHY BEFORE disabling GEMAC so phylib cannot run
+	 * pfe_eth_adjust_link() concurrently and re-enable GEMAC during close.
+	 */
 	if (priv->phydev)
 		pfe_phy_exit(dev);
+
+	pfe_eth_stop(priv);
 
 	/* Drain in-flight TX descriptors owned by GEM0 before unregistering. */
 	while (hif_lib_tx_pending(&priv->client) && retries-- > 0) {
@@ -741,8 +764,10 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 	    unlikely(skb_linearize(skb)))
 		goto drop_skb;
 
-	if (unlikely(eth_skb_pad(skb)))
+	if (unlikely(eth_skb_pad(skb))) {
+		dev_core_stats_tx_dropped_inc(dev);
 		return NETDEV_TX_OK;
+	}
 
 	pkt_len = skb->len;
 	if (skb_headlen(skb) < min_t(unsigned int, pkt_len, PFE_TX_MIN_HEADLEN) &&
@@ -754,7 +779,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 
 	head_descs = DIV_ROUND_UP(sizeof(struct hif_hdr) + skb_headlen(skb),
 				  PFE_HIF_MAX_BD_LEN);
-	if (unlikely(head_descs >= PFE_TX_MAX_SG_DESCS))
+	if (unlikely(head_descs > PFE_TX_MAX_SG_DESCS))
 		goto drop_skb;
 
 	if (skb_is_nonlinear(skb)) {
@@ -790,8 +815,12 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 	}
 
 	dev_sw_netstats_tx_add(dev, 1, pkt_len);
-	/* Reclaim on xmit only when remaining ring space nears stop threshold. */
-	if (unlikely(avail - req_descs < PFE_TX_STOP_THRES * 2))
+	/*
+	 * Reclaim and unmask TX IRQ when ring space nears stop threshold OR
+	 * when BQL (netdev_sent_queue) stopped the xmit queue.
+	 */
+	if (unlikely(avail - req_descs < PFE_TX_STOP_THRES * 2 ||
+		     netif_xmit_stopped(netdev_get_tx_queue(dev, 0))))
 		pfe_eth_poll_tx(priv, PFE_ETH_TX_FREE_MAX,
 				PFE_TX_STOP_THRES, false, true);
 	return NETDEV_TX_OK;
@@ -1095,16 +1124,13 @@ static int pfe_eth_probe_gem0(struct pfe *pfe, struct device_node *np)
 
 	/*
 	 * MAC address resolution order:
-	 *  1. Device Tree local-mac-address / mac-address / nvmem cell
-	 *  2. U-Boot bootargs / module parameter mac_addr=...
-	 *  3. Random locally-administered Ethernet address
+	 *  1. U-Boot bootargs / module parameter mac_addr=...
+	 *  2. Random locally-administered Ethernet address
 	 */
-	if (of_get_ethdev_address(np, dev)) {
-		if (pfe_boot_mac0_valid)
-			eth_hw_addr_set(dev, pfe_boot_mac0);
-		else
-			eth_hw_addr_random(dev);
-	}
+	if (pfe_boot_mac0_valid)
+		eth_hw_addr_set(dev, pfe_boot_mac0);
+	else
+		eth_hw_addr_random(dev);
 
 	pfe_gem0_netdev = dev;
 	rc = register_netdev(dev);
