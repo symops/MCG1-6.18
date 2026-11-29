@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
  * HIF client registration, RX buffer sizing, and TX SG submission helpers
- * for LS1024A PFE (Linux 6.18).
+ * for LS1024A PFE (Linux 6.18), single-GEM0 configuration.
  */
 #ifndef _PFE_HIF_LIB_H_
 #define _PFE_HIF_LIB_H_
 
 #include <linux/spinlock.h>
 #include <linux/types.h>
+
+#include "pfe_hw_lib.h"
 
 struct pfe;
 struct net_device;

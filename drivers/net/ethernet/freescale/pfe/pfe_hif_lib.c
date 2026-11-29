@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * HIF client registration, RX page_pool lifecycle, and direct TX submission
- * for LS1024A PFE (Linux 6.18).
+ * HIF client registration, RX page_pool lifecycle, and SG TX submission
+ * for LS1024A PFE (Linux 6.18), single-GEM0 configuration.
  */
 
 #include <linux/cache.h>
@@ -10,7 +10,7 @@
 #include <linux/netdevice.h>
 #include <linux/rcupdate.h>
 #include <linux/skbuff.h>
-#include <linux/slab.h>
+#include <net/page_pool/helpers.h>
 
 #include "pfe_mod.h"
 #include "pfe_hif_lib.h"
@@ -22,17 +22,21 @@ unsigned int pfe_pkt_headroom = PFE_PKT_HEADROOM;
 int hif_lib_client_register(struct hif_client_s *client)
 {
 	struct pfe *pfe;
+	struct pfe_hif *hif;
 
-	if (!client || !client->pfe || client->id < 0 ||
-	    client->id >= HIF_CLIENTS_MAX)
+	if (!client || !client->pfe || client->id != PFE_CL_GEM0)
 		return -EINVAL;
 
 	pfe = client->pfe;
-	if (READ_ONCE(pfe->hif_client[client->id]))
+	hif = &pfe->hif;
+	if (READ_ONCE(pfe->hif_client[PFE_CL_GEM0]))
 		return -EINVAL;
 
-	WRITE_ONCE(pfe->hif_client[client->id], client);
-	hif_process_client_req(&pfe->hif, REQUEST_CL_REGISTER, client->id);
+	WRITE_ONCE(pfe->hif_client[PFE_CL_GEM0], client);
+	spin_lock_bh(&hif->tx_lock);
+	hif->client_gen[PFE_CL_GEM0]++;
+	set_bit(PFE_CL_GEM0, &hif->client_active);
+	spin_unlock_bh(&hif->tx_lock);
 
 	return 0;
 }
@@ -40,20 +44,31 @@ int hif_lib_client_register(struct hif_client_s *client)
 int hif_lib_client_unregister(struct hif_client_s *client)
 {
 	struct pfe *pfe;
+	struct pfe_hif *hif;
+	struct pfe_tx_done_batch batch;
 
-	if (!client || !client->pfe || client->id < 0 ||
-	    client->id >= HIF_CLIENTS_MAX)
+	if (!client || !client->pfe || client->id != PFE_CL_GEM0)
 		return -EINVAL;
 
 	pfe = client->pfe;
-	hif_process_client_req(&pfe->hif, REQUEST_CL_UNREGISTER, client->id);
-	WRITE_ONCE(pfe->hif_client[client->id], NULL);
+	hif = &pfe->hif;
+	pfe_hif_release_tx_irq(hif, PFE_CL_GEM0);
+	spin_lock_bh(&hif->tx_lock);
+	clear_bit(PFE_CL_GEM0, &hif->client_active);
+	hif->client_gen[PFE_CL_GEM0]++;
+	hif->client_tx_pending[PFE_CL_GEM0] = 0;
+	spin_unlock_bh(&hif->tx_lock);
+
+	hif_tx_done_process(hif, HIF_TX_DESC_NT, &batch);
+	pfe_tx_dispatch_batch(hif, &batch);
+
+	WRITE_ONCE(pfe->hif_client[PFE_CL_GEM0], NULL);
 	/*
 	 * Wait for any concurrent pfe_hif_rx_process() or pfe_tx_dispatch_batch()
 	 * RCU readers to finish before the caller frees client->priv.
 	 */
 	synchronize_rcu();
-	napi_synchronize(&pfe->hif.napi);
+	napi_synchronize(&hif->napi);
 
 	return 0;
 }
@@ -76,16 +91,12 @@ unsigned int hif_lib_tx_avail(struct hif_client_s *client)
 	struct pfe_hif *hif;
 	unsigned int avail;
 
-	if (unlikely(!client || !client->pfe ||
-		     client->id < 0 || client->id >= HIF_CLIENTS_MAX))
+	if (unlikely(!client || !client->pfe || client->id != PFE_CL_GEM0))
 		return 0;
 
 	hif = &client->pfe->hif;
 	spin_lock_bh(&hif->tx_lock);
-	if (unlikely(!test_bit(client->id, &hif->client_active)))
-		avail = 0;
-	else
-		avail = hif->TxAvail;
+	avail = test_bit(PFE_CL_GEM0, &hif->client_active) ? hif->TxAvail : 0;
 	spin_unlock_bh(&hif->tx_lock);
 
 	return avail;
@@ -96,13 +107,12 @@ unsigned int hif_lib_tx_pending(struct hif_client_s *client)
 	struct pfe_hif *hif;
 	unsigned int pending;
 
-	if (unlikely(!client || !client->pfe ||
-		     client->id < 0 || client->id >= HIF_CLIENTS_MAX))
+	if (unlikely(!client || !client->pfe || client->id != PFE_CL_GEM0))
 		return 0;
 
 	hif = &client->pfe->hif;
 	spin_lock_bh(&hif->tx_lock);
-	pending = hif->client_tx_pending[client->id];
+	pending = hif->client_tx_pending[PFE_CL_GEM0];
 	spin_unlock_bh(&hif->tx_lock);
 
 	return pending;
@@ -140,7 +150,7 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 	int rc;
 
 	if (unlikely(!client || !client->pfe || !head_data ||
-		     client->id < 0 || client->id >= HIF_CLIENTS_MAX))
+		     client->id != PFE_CL_GEM0))
 		return -EINVAL;
 
 	hif = &client->pfe->hif;
@@ -184,7 +194,7 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client, unsigned int qno,
 		spin_lock_bh(client->tx_clean_lock);
 	spin_lock_bh(&hif->tx_lock);
 
-	if (unlikely(!test_bit(client->id, &hif->client_active))) {
+	if (unlikely(!test_bit(PFE_CL_GEM0, &hif->client_active))) {
 		spin_unlock_bh(&hif->tx_lock);
 		if (client->tx_clean_lock)
 			spin_unlock_bh(client->tx_clean_lock);
@@ -241,16 +251,10 @@ int pfe_hif_lib_init(struct pfe *pfe)
 	BUILD_BUG_ON(!IS_ALIGNED(PFE_BUF_SIZE, SMP_CACHE_BYTES));
 
 	pool = page_pool_create(&pp_params);
-	if (IS_ERR(pool)) {
-		dev_err(pfe->dev, "%s: failed to create RX page_pool: %ld\n",
-			__func__, PTR_ERR(pool));
+	if (IS_ERR(pool))
 		return PTR_ERR(pool);
-	}
 
 	pfe->hif.rx_pool = pool;
-	dev_info(pfe->dev, "pfe_hif_lib_init: pkt size %u, rx buffers %u (page_pool)\n",
-		 pfe_pkt_size, HIF_RX_DESC_NT);
-
 	return 0;
 }
 
