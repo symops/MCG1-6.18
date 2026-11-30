@@ -1173,16 +1173,6 @@ static void pfe_eth_extphy_clk_release(void *data)
 static u8 pfe_boot_mac0[ETH_ALEN];
 static bool pfe_boot_mac0_valid;
 
-/*
- * Board default for GEM0. The DT carries no local-mac-address and the
- * bootloader does not pass mac_addr=, so without this fallback the interface
- * would get a random address on every boot. The mac_addr= parameter and the
- * DT property still take precedence.
- */
-static const u8 pfe_default_mac[ETH_ALEN] = {
-	0x00, 0x90, 0xa9, 0x3a, 0x34, 0x86
-};
-
 static char pfe_boot_mac_param[64];
 module_param_string(mac_addr, pfe_boot_mac_param, sizeof(pfe_boot_mac_param), 0444);
 MODULE_PARM_DESC(mac_addr, "Initial MAC address for GEM0");
@@ -1278,16 +1268,14 @@ static int pfe_eth_probe_gem0(struct pfe *pfe, struct device_node *np)
 		priv->phy_mode = PHY_INTERFACE_MODE_MII;
 
 	/*
-	 * MAC address resolution order:
-	 *  1. mac_addr= module parameter / boot argument
-	 *  2. DT local-mac-address
-	 *  3. random locally-administered address
+	 * MAC address resolution: mac_addr= (module parameter / boot argument)
+	 * if present, otherwise a random locally-administered address -- same
+	 * behaviour as the original 6.18 driver.
 	 */
-	if (pfe_boot_mac0_valid) {
+	if (pfe_boot_mac0_valid)
 		eth_hw_addr_set(dev, pfe_boot_mac0);
-	} else if (of_get_ethdev_address(np, dev)) {
-		eth_hw_addr_set(dev, pfe_default_mac);
-	}
+	else
+		eth_hw_addr_random(dev);
 
 	pfe_gem0_netdev = dev;
 	rc = register_netdev(dev);
