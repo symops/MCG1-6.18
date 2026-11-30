@@ -151,8 +151,7 @@ void pfe_tx_dispatch_batch(struct pfe_hif *hif,
 			   const struct pfe_tx_done_batch *batch);
 void pfe_hif_request_tx_irq(struct pfe_hif *hif, unsigned int client_id);
 void pfe_hif_release_tx_irq(struct pfe_hif *hif, unsigned int client_id);
-void hif_process_client_req(struct pfe_hif *hif, int req, int data1);
 int pfe_hif_init(struct pfe *pfe);
 void pfe_hif_exit(struct pfe *pfe);
 
-#endif /* _PFE_HIF_H_ */
+#endif /* _PFE_HIF_H_ */[span_2](start_span)[span_2](end_span)
