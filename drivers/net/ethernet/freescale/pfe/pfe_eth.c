@@ -303,7 +303,7 @@ static int pfe_phy_init(struct net_device *dev)
 
 	phy_np = of_parse_phandle(priv->of_node, "phy-handle", 0);
 	if (!phy_np)
-		return -ENODEV;
+		return -ENOENT;
 
 	phydev = of_phy_connect(dev, phy_np, &pfe_eth_adjust_link,
 				0, priv->phy_mode);
@@ -657,8 +657,13 @@ static int pfe_eth_open(struct net_device *dev)
 	pfe_eth_class_register_port(priv);
 	pfe_eth_start(priv);
 
-	if (pfe_phy_init(dev)) {
+	rc = pfe_phy_init(dev);
+	if (rc == -ENOENT) {
 		netdev_info(dev, "no phy-handle in DT yet -- link will stay down\n");
+		netif_carrier_off(dev);
+	} else if (rc) {
+		netdev_warn(dev, "failed to connect PHY (%d) -- link will stay down\n",
+			    rc);
 		netif_carrier_off(dev);
 	}
 
@@ -1027,6 +1032,14 @@ static void pfe_eth_set_multi(struct net_device *dev)
 	spin_unlock_irqrestore(&priv->lock, flags);
 }
 
+static netdev_features_t pfe_eth_features_check(struct sk_buff *skb,
+						struct net_device *dev,
+						netdev_features_t features)
+{
+	(void)dev;
+	return vlan_features_check(skb, features);
+}
+
 static int pfe_eth_set_features(struct net_device *dev, netdev_features_t features)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
@@ -1067,6 +1080,7 @@ static const struct net_device_ops pfe_netdev_ops = {
 	.ndo_set_mac_address = pfe_eth_set_mac_address,
 	.ndo_validate_addr = eth_validate_addr,
 	.ndo_set_rx_mode = pfe_eth_set_multi,
+	.ndo_features_check = pfe_eth_features_check,
 	.ndo_set_features = pfe_eth_set_features,
 	.ndo_eth_ioctl = phy_do_ioctl,
 };

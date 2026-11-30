@@ -838,39 +838,6 @@ static void hif_wait_dma_idle(struct pfe_hif *hif)
 	msleep(10);
 }
 
-void hif_process_client_req(struct pfe_hif *hif, int req, int data1)
-{
-	unsigned int client_id = data1;
-	struct pfe_tx_done_batch batch;
-
-	if (client_id != PFE_CL_GEM0)
-		return;
-
-	switch (req) {
-	case REQUEST_CL_REGISTER:
-		spin_lock_bh(&hif->tx_lock);
-		hif->client_gen[PFE_CL_GEM0]++;
-		set_bit(PFE_CL_GEM0, &hif->client_active);
-		spin_unlock_bh(&hif->tx_lock);
-		break;
-
-	case REQUEST_CL_UNREGISTER:
-		pfe_hif_release_tx_irq(hif, PFE_CL_GEM0);
-		spin_lock_bh(&hif->tx_lock);
-		clear_bit(PFE_CL_GEM0, &hif->client_active);
-		hif->client_gen[PFE_CL_GEM0]++;
-		hif->client_tx_pending[PFE_CL_GEM0] = 0;
-		__hif_tx_done_process(hif, HIF_TX_DESC_NT, &batch);
-		spin_unlock_bh(&hif->tx_lock);
-		pfe_tx_dispatch_batch(hif, &batch);
-		break;
-
-	default:
-		dev_err(hif->dev, "%s: unsupported request %d\n", __func__, req);
-		break;
-	}
-}
-
 static int pfe_hif_alloc_irq(struct pfe *pfe)
 {
 	struct pfe_hif *hif = &pfe->hif;
