@@ -81,6 +81,19 @@ static void hif_rx_refill_one(struct pfe_hif *hif, struct hif_desc *desc,
 		return;
 	}
 
+	/*
+	 * Invalidate dirty CPU D-cache lines across the remainder of this
+	 * 2048-byte fragment (PFE_BUF_SIZE - PFE_PKT_HEADROOM = 1920 bytes,
+	 * strictly cache-line aligned) before setting DESC_EN.
+	 * page_pool_dev_alloc_frag() skips CPU sync on initial page allocation
+	 * and only syncs on recycle when the last fragment of a 4 KiB page is
+	 * freed, leaving dirty lines from prior skb_shared_info or packet edits
+	 * eligible for writeback eviction over incoming DMA data on Cortex-A9.
+	 */
+	dma_sync_single_for_device(hif->dev, dma,
+				   PFE_BUF_SIZE - PFE_PKT_HEADROOM,
+				   DMA_FROM_DEVICE);
+
 	sw->page = page;
 	sw->page_offset = offset;
 	WRITE_ONCE(desc->data, lower_32_bits(dma));
@@ -99,6 +112,7 @@ static int hif_rx_desc_init(struct pfe_hif *hif)
 	BUILD_BUG_ON(!is_power_of_2(HIF_RX_DESC_NT));
 	BUILD_BUG_ON(!is_power_of_2(HIF_TX_DESC_NT));
 	BUILD_BUG_ON(PFE_RX_MAX_DMA_LEN <= PFE_PKT_HEADROOM + sizeof(struct hif_hdr));
+	BUILD_BUG_ON(PFE_BUF_SIZE - PFE_PKT_HEADROOM < PFE_PKT_SIZE);
 
 	hif->Rxtoclean = 0;
 	hif->rx_drop_multi_bd = false;
