@@ -1264,6 +1264,7 @@ static int pfe_eth_probe_gem0(struct pfe *pfe, struct device_node *np)
 	dev->hw_features = NETIF_F_RXCSUM | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
 			   NETIF_F_SG;
 	dev->features |= dev->hw_features | NETIF_F_GRO;
+	dev->vlan_features = NETIF_F_SG;
 
 	priv = netdev_priv(dev);
 	priv->pfe = pfe;
