@@ -34,6 +34,7 @@ int hif_lib_client_register(struct hif_client_s *client)
 
 	rcu_assign_pointer(pfe->hif_client[PFE_CL_GEM0], client);
 	spin_lock_bh(&hif->tx_lock);
+	hif->client_tx_pending[PFE_CL_GEM0] = 0;
 	hif->client_gen[PFE_CL_GEM0]++;
 	set_bit(PFE_CL_GEM0, &hif->client_active);
 	spin_unlock_bh(&hif->tx_lock);
@@ -202,6 +203,18 @@ int pfe_hif_lib_init(struct pfe *pfe)
 	BUILD_BUG_ON(PFE_BUF_SIZE > PAGE_SIZE);
 	BUILD_BUG_ON(!IS_ALIGNED(PFE_PKT_HEADROOM, SMP_CACHE_BYTES));
 	BUILD_BUG_ON(!IS_ALIGNED(PFE_BUF_SIZE, SMP_CACHE_BYTES));
+
+	/*
+	 * pfe_platform_probe() calls this once before pfe_hif_init(), and
+	 * pfe_hif_init() calls it again after the NAPI instance exists. Drop any
+	 * previous pool so the surviving one is created with a valid napi
+	 * pointer; the early pool has no pages yet, so this is cheap and does
+	 * not leak page_pool state.
+	 */
+	if (pfe->hif.rx_pool) {
+		page_pool_destroy(pfe->hif.rx_pool);
+		pfe->hif.rx_pool = NULL;
+	}
 
 	pool = page_pool_create(&pp_params);
 	if (IS_ERR(pool))

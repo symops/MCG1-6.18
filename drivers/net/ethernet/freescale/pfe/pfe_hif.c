@@ -60,9 +60,14 @@ static void hif_rx_refill_one(struct pfe_hif *hif, struct hif_desc *desc,
 		return;
 	}
 
-	dma = page_pool_get_dma_addr(page) + offset;
+	/* The HIF writes the frame at the descriptor address. Offset the DMA
+	 * address by PFE_PKT_HEADROOM so the 6-byte hif_hdr lands exactly at
+	 * PFE_PKT_HEADROOM, leaving the same headroom for the network stack
+	 * that the vendor driver relied on.
+	 */
+	dma = page_pool_get_dma_addr(page) + offset + PFE_PKT_HEADROOM;
 	if (unlikely(upper_32_bits(dma) ||
-		     upper_32_bits(dma + PFE_RX_MAX_DMA_LEN - 1))) {
+		     upper_32_bits(dma + PFE_PKT_SIZE - 1))) {
 		dev_err_ratelimited(hif->dev,
 				    "RX page_pool DMA address %pad exceeds 32-bit HIF limit\n",
 				    &dma);
@@ -82,7 +87,7 @@ static void hif_rx_refill_one(struct pfe_hif *hif, struct hif_desc *desc,
 	/* Ensure data/status writes are visible to HIF DMA before setting DESC_EN. */
 	dma_wmb();
 	WRITE_ONCE(desc->ctrl, BD_CTRL_PKT_INT_EN | BD_CTRL_LIFM |
-		   BD_CTRL_DIR | BD_CTRL_DESC_EN | BD_BUF_LEN(PFE_RX_MAX_DMA_LEN));
+		   BD_CTRL_DIR | BD_CTRL_DESC_EN | BD_BUF_LEN(PFE_PKT_SIZE));
 }
 
 static int hif_rx_desc_init(struct pfe_hif *hif)
@@ -467,9 +472,14 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 		WRITE_ONCE(desc->data, lower_32_bits(segs[i].dma));
 		WRITE_ONCE(desc->status, 0);
 
-		ctrl = BD_CTRL_PKT_XFER | BD_CTRL_DESC_EN | BD_BUF_LEN(segs[i].len);
+		/*
+		 * Match the vendor HIF TX descriptor: host-originated frames
+		 * must not be parsed or prefetched on the last buffer.
+		 */
+		ctrl = BD_CTRL_DESC_EN | BD_BUF_LEN(segs[i].len);
 		if (is_last)
-			ctrl |= BD_CTRL_LIFM | BD_CTRL_CBD_INT_EN;
+			ctrl |= BD_CTRL_LIFM | BD_CTRL_BRFETCH_DISABLE |
+				BD_CTRL_RTFETCH_DISABLE | BD_CTRL_PARSE_DISABLE;
 
 		/*
 		 * Write descriptors 1..N-1 first and descriptor 0 last so the
@@ -484,11 +494,12 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 
 	{
 		struct hif_desc *first = hif->TxBase + start_idx;
-		u32 first_ctrl = BD_CTRL_PKT_XFER | BD_CTRL_DESC_EN |
-				 BD_BUF_LEN(segs[0].len);
+		u32 first_ctrl = BD_CTRL_DESC_EN | BD_BUF_LEN(segs[0].len);
 
 		if (nr_segs == 1)
-			first_ctrl |= BD_CTRL_LIFM | BD_CTRL_CBD_INT_EN;
+			first_ctrl |= BD_CTRL_LIFM | BD_CTRL_BRFETCH_DISABLE |
+				      BD_CTRL_RTFETCH_DISABLE |
+				      BD_CTRL_PARSE_DISABLE;
 
 		dma_wmb();
 		WRITE_ONCE(first->ctrl, first_ctrl);
@@ -608,8 +619,8 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 		}
 
 		len = BD_BUF_LEN(ctrl);
-		if (unlikely(len <= PFE_PKT_HEADROOM + sizeof(struct hif_hdr) ||
-			     len > PFE_RX_MAX_DMA_LEN)) {
+		if (unlikely(len <= sizeof(struct hif_hdr) ||
+			     len > PFE_PKT_SIZE)) {
 			if (unlikely(!hif_rx_drop_advance(hif, desc, sw, desc_p,
 							  ring_mask, &refilled))) {
 				*rx_stall = true;
@@ -619,9 +630,14 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 			continue;
 		}
 
-		/* Invalidate CPU cache lines for the received frame (PP_FLAG_DMA_SYNC_DEV). */
+		/*
+		 * Invalidate CPU cache lines for the received frame
+		 * (PP_FLAG_DMA_SYNC_DEV). The DMA wrote at page_offset +
+		 * PFE_PKT_HEADROOM, so the sync range must start there; syncing
+		 * from page_offset would leave the last 128 bytes stale.
+		 */
 		page_pool_dma_sync_for_cpu(hif->rx_pool, sw->page,
-					   sw->page_offset, len);
+					   sw->page_offset + PFE_PKT_HEADROOM, len);
 
 		rx_page = sw->page;
 		rx_offset = sw->page_offset;
@@ -649,7 +665,7 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 			refilled = true;
 
 		client->rx_pkt(client->priv, rx_page, rx_offset,
-			       len - PFE_PKT_HEADROOM - sizeof(struct hif_hdr),
+			       len - sizeof(struct hif_hdr),
 			       PFE_PKT_HEADROOM + sizeof(struct hif_hdr),
 			       pkt_hdr->client_ctrl | (pkt_hdr->client_ctrl1 << 16));
 
@@ -738,37 +754,33 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 
 	(void)irq;
 	int_status = readl(HIF_INT_SRC);
+	if (!(int_status & HIF_INT))
+		return IRQ_NONE;
 
 	spin_lock(&hif->irq_lock);
 	int_enable_mask = hif->int_en_cache;
-	if (!(int_status & (int_enable_mask & ~HIF_INT_EN))) {
-		spin_unlock(&hif->irq_lock);
-		return IRQ_NONE;
-	}
 
-	ack_mask = int_status & (HIF_INT | HIF_RXPKT_INT | HIF_TXPKT_INT);
-	int_status &= ~HIF_INT;
-	if (int_status & HIF_RXPKT_INT) {
-		int_status &= ~HIF_RXPKT_INT;
+	/* Mask the sources we are about to service; NAPI re-enables them. */
+	if (int_status & HIF_RXPKT_INT)
 		int_enable_mask &= ~HIF_RXPKT_INT_EN;
-	}
-	if (int_status & HIF_TXPKT_INT) {
-		int_status &= ~HIF_TXPKT_INT;
+	if (int_status & HIF_TXPKT_INT)
 		int_enable_mask &= ~HIF_TXPKT_INT_EN;
-	}
 	if (!(int_enable_mask & (HIF_RXPKT_INT_EN | HIF_TXPKT_INT_EN)))
 		int_enable_mask &= ~HIF_INT_EN;
 
 	pfe_hif_set_int_enable_locked(hif, int_enable_mask);
 	spin_unlock(&hif->irq_lock);
 
-	if (unlikely(int_status)) {
+	/*
+	 * Acknowledge every bit we observed, including unknown ones: a pending
+	 * source left unacked would keep the level-triggered line asserted and
+	 * cause an interrupt storm.
+	 */
+	ack_mask = int_status;
+	if (unlikely(int_status & ~(HIF_INT | HIF_RXPKT_INT | HIF_TXPKT_INT)))
 		dev_err_ratelimited(hif->dev, "%s: unhandled HIF interrupt %#x\n",
-				    __func__, int_status);
-		ack_mask |= int_status;
-	}
-
-	/* Acknowledge cleared interrupt sources in HIF_INT_SRC (write-1-to-clear). */
+				    __func__,
+				    int_status & ~(HIF_INT | HIF_RXPKT_INT | HIF_TXPKT_INT));
 	writel(ack_mask, HIF_INT_SRC);
 
 	if (napi_schedule_prep(&hif->napi))
@@ -882,10 +894,8 @@ int pfe_hif_init(struct pfe *pfe)
 	if (rc)
 		goto err_napi_disable;
 
-	writel((readl(HIF_RX_CTRL) & ~HIF_CTRL_BDP_CH_START_WSTB) |
-	       HIF_CTRL_BDP_POLL_CTRL_EN, HIF_RX_CTRL);
-	writel((readl(HIF_TX_CTRL) & ~HIF_CTRL_BDP_CH_START_WSTB) |
-	       HIF_CTRL_BDP_POLL_CTRL_EN, HIF_TX_CTRL);
+	/* Program the HIF BDP poll cycles exactly like the vendor driver. */
+	hif_init();
 	hif_rx_dma_start();
 	hif_rx_enable();
 	hif_tx_enable();

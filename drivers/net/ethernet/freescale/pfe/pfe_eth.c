@@ -24,6 +24,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/ethtool.h>
 #include <linux/etherdevice.h>
+#include <linux/if_vlan.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -32,6 +33,7 @@
 #include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/of_mdio.h>
+#include <linux/of_net.h>
 #include <linux/phy.h>
 #include <linux/skbuff.h>
 #include <linux/string.h>
@@ -44,6 +46,9 @@
 
 #define HIF_GEMAC_TMUQ_BASE			6
 #define PFE_PHY_SHD_RGMII_MODE_VENDOR_VAL	0x08c
+
+/* PHY ID mask used for OUI/model comparison (linux/phy.h dropped it). */
+#define PFE_PHY_ID_MASK		0xfffffff0U
 
 struct pfe_mdio_priv {
 	void __iomem *EMAC_baseaddr;
@@ -64,7 +69,7 @@ static void pfe_phy_restore_led_mode(struct phy_device *phydev)
 		    BCM54XX_SHD_LEDS1_LED3(BCM_LED_SRC_LINKSPD2);
 	int rc;
 
-	if (!phydev || (phydev->phy_id & PHY_ID_MASK) != PHY_ID_BCM54612E)
+	if (!phydev || (phydev->phy_id & PFE_PHY_ID_MASK) != PHY_ID_BCM54612E)
 		return;
 
 	rc = phy_write(phydev, MII_BCM54XX_SHD,
@@ -176,7 +181,7 @@ static int pfe_eth_mdio_init(struct pfe *pfe, struct device_node *pfe_np)
 	bus->parent = pfe->dev;
 
 	pfe_mii_bus = bus;
-	rc = phy_register_fixup_for_uid(PHY_ID_BCM54612E, PHY_ID_MASK,
+	rc = phy_register_fixup_for_uid(PHY_ID_BCM54612E, PFE_PHY_ID_MASK,
 					pfe_phy_bcm54612e_fixup);
 	if (rc)
 		dev_warn(pfe->dev, "failed to register BCM54612E PHY fixup: %d\n", rc);
@@ -185,7 +190,7 @@ static int pfe_eth_mdio_init(struct pfe *pfe, struct device_node *pfe_np)
 	of_node_put(mdio_np);
 	if (rc) {
 		dev_err(pfe->dev, "of_mdiobus_register() failed: %d\n", rc);
-		phy_unregister_fixup_for_uid(PHY_ID_BCM54612E, PHY_ID_MASK);
+		phy_unregister_fixup_for_uid(PHY_ID_BCM54612E, PFE_PHY_ID_MASK);
 		pfe_mii_bus = NULL;
 		mdiobus_free(bus);
 		return rc;
@@ -200,7 +205,7 @@ static void pfe_eth_mdio_exit(void)
 		return;
 
 	mdiobus_unregister(pfe_mii_bus);
-	phy_unregister_fixup_for_uid(PHY_ID_BCM54612E, PHY_ID_MASK);
+	phy_unregister_fixup_for_uid(PHY_ID_BCM54612E, PFE_PHY_ID_MASK);
 	mdiobus_free(pfe_mii_bus);
 	pfe_mii_bus = NULL;
 }
@@ -508,7 +513,7 @@ static void pfe_eth_rx_pkt(void *data, struct page *rx_page,
 		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) > PFE_BUF_SIZE);
 
 	if (unlikely(READ_ONCE(priv->closing) || !netif_running(dev) ||
-		     offset > PFE_RX_MAX_DMA_LEN ||
+		     len < ETH_HLEN || offset > PFE_RX_MAX_DMA_LEN ||
 		     len > PFE_RX_MAX_DMA_LEN - offset)) {
 		page_pool_put_full_page(priv->pfe->hif.rx_pool, rx_page, true);
 		dev_core_stats_rx_dropped_inc(dev);
@@ -890,7 +895,8 @@ static void pfe_eth_tx_timeout(struct net_device *dev, unsigned int txqueue)
  */
 static unsigned int pfe_eth_get_hash(const u8 *addr)
 {
-	u64 val = get_unaligned_le48(addr);
+	u64 val = get_unaligned_le32(addr) |
+		  ((u64)get_unaligned_le16(addr + 4) << 32);
 	unsigned int hash = 0;
 	int i;
 
@@ -1055,43 +1061,19 @@ static int __init pfe_mac_addr_setup(char *str)
 	return 1;
 }
 __setup("mac_addr=", pfe_mac_addr_setup);
-#else
-static const char *pfe_find_cmdline_mac_str(char *buf, size_t size)
-{
-	const char *p = saved_command_line;
-	size_t len;
-
-	if (!p)
-		return NULL;
-	while ((p = strstr(p, "mac_addr=")) != NULL) {
-		if (p == saved_command_line || *(p - 1) == ' ') {
-			p += strlen("mac_addr=");
-			len = strcspn(p, " \t\n");
-			if (len > 0) {
-				strscpy(buf, p, min(size, len + 1));
-				return buf;
-			}
-			return NULL;
-		}
-		p += strlen("mac_addr=");
-	}
-	return NULL;
-}
 #endif
 
 static void pfe_init_boot_mac(void)
 {
-	if (pfe_boot_mac_param[0]) {
+	/*
+	 * Built-in: the __setup() hook above handles mac_addr= on the kernel
+	 * command line. As a module there is no such hook and
+	 * saved_command_line is not exported to modules, so the address must
+	 * be passed as a module parameter:
+	 *   modprobe fsl_ls1024a_pfe mac_addr=xx:xx:xx:xx:xx:xx
+	 */
+	if (pfe_boot_mac_param[0])
 		pfe_parse_mac_str(pfe_boot_mac_param);
-#ifdef MODULE
-	} else {
-		char buf[64];
-		const char *mac_str = pfe_find_cmdline_mac_str(buf, sizeof(buf));
-
-		if (mac_str)
-			pfe_parse_mac_str(mac_str);
-#endif
-	}
 }
 
 static struct device_node *pfe_find_gem0_node(struct device_node *pfe_np)
@@ -1155,13 +1137,15 @@ static int pfe_eth_probe_gem0(struct pfe *pfe, struct device_node *np)
 
 	/*
 	 * MAC address resolution order:
-	 *  1. U-Boot bootargs / module parameter mac_addr=...
-	 *  2. Random locally-administered Ethernet address
+	 *  1. mac_addr= module parameter / boot argument
+	 *  2. DT local-mac-address
+	 *  3. random locally-administered address
 	 */
-	if (pfe_boot_mac0_valid)
+	if (pfe_boot_mac0_valid) {
 		eth_hw_addr_set(dev, pfe_boot_mac0);
-	else
+	} else if (of_get_ethdev_address(np, dev)) {
 		eth_hw_addr_random(dev);
+	}
 
 	pfe_gem0_netdev = dev;
 	rc = register_netdev(dev);

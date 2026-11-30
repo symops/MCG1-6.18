@@ -27,28 +27,16 @@ enum {
 	HIF_CL_MAX
 };
 
-/* HIF_TX_CTRL / HIF_RX_CTRL bits */
-#define HIF_CTRL_BDP_POLL_CTRL_EN	(1 << 1)
-#define HIF_CTRL_BDP_CH_START_WSTB	(1 << 2)
+/*
+ * HIF_TX_CTRL / HIF_RX_CTRL, HIF_INT_ENABLE and buffer-descriptor bit
+ * definitions live in cbus/hif.h (pulled in via pfe_hw_lib.h); do not
+ * redefine them here -- duplicate definitions only produce warnings and
+ * risk drifting from the hardware header.
+ */
 
-/* HIF_INT_ENABLE bits */
-#define HIF_INT_EN		(1 << 0)
-#define HIF_RXPKT_INT_EN	(1 << 2)
-#define HIF_TXPKT_INT_EN	(1 << 4)
-
-/* Buffer descriptor control bits */
-#define BD_CTRL_BUFLEN_MASK	0xffff
-#define BD_BUF_LEN(x)		((x) & BD_CTRL_BUFLEN_MASK)
-#define BD_CTRL_CBD_INT_EN	(1 << 16)
-#define BD_CTRL_PKT_INT_EN	(1 << 17)
-#define BD_CTRL_LIFM		(1 << 18)
-#define BD_CTRL_DIR		(1 << 20)
-#define BD_CTRL_PKT_XFER	(1 << 24)
-#define BD_CTRL_DESC_EN		(1 << 31)
-
-/* hif_hdr.client_ctrl flags */
+/* hif_hdr.client_ctrl flags (vendor pfe_hif.h values). */
 #define HIF_CTRL_TX_CHECKSUM		(1 << 2)
-#define HIF_CTRL_RX_CHECKSUMMED		(1 << 4)
+#define HIF_CTRL_RX_CHECKSUMMED		(1 << 2)
 
 #define HIF_RX_POLL_WEIGHT	64
 #define TX_FREE_MAX_COUNT	256
