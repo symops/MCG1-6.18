@@ -780,6 +780,7 @@ static int pfe_hif_rx_poll(struct napi_struct *napi, int budget)
 static irqreturn_t hif_isr(int irq, void *dev_id)
 {
 	struct pfe_hif *hif = (struct pfe_hif *)dev_id;
+	unsigned long flags;
 	u32 int_status;
 	u32 int_enable_mask;
 
@@ -788,7 +789,7 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 	if (!(int_status & HIF_INT))
 		return IRQ_NONE;
 
-	spin_lock(&hif->irq_lock);
+	spin_lock_irqsave(&hif->irq_lock, flags);
 	int_enable_mask = hif->int_en_cache;
 
 	/* Mask the sources we are about to service; NAPI re-enables them. */
@@ -811,7 +812,7 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 	 * and the ack and lose the completion.
 	 */
 	writel(int_status, HIF_INT_SRC);
-	spin_unlock(&hif->irq_lock);
+	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
 	if (unlikely(int_status & ~(HIF_INT | HIF_RXPKT_INT | HIF_TXPKT_INT)))
 		dev_err_ratelimited(hif->dev, "%s: unhandled HIF interrupt %#x\n",
@@ -933,17 +934,21 @@ void pfe_hif_exit(struct pfe *pfe)
 	unsigned long flags;
 
 	/*
-	 * Mask all HIF interrupts and free the IRQ handler before cancelling
-	 * OOM work, disabling NAPI, or tearing down rings so neither hif_isr()
-	 * nor rx_oom_work can re-schedule NAPI concurrently with teardown.
+	 * Mask all HIF interrupts and free the IRQ handler first, then disable
+	 * NAPI before cancelling/disabling rx_oom_work so an active poll cannot
+	 * schedule rx_oom_work or re-enable interrupts after teardown starts.
 	 */
 	spin_lock_irqsave(&hif->irq_lock, flags);
 	pfe_hif_set_int_enable_locked(hif, 0);
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
 	pfe_hif_free_irq(pfe);
-	cancel_delayed_work_sync(&hif->rx_oom_work);
 	napi_disable(&hif->napi);
+	disable_delayed_work_sync(&hif->rx_oom_work);
+
+	spin_lock_irqsave(&hif->irq_lock, flags);
+	pfe_hif_set_int_enable_locked(hif, 0);
+	spin_unlock_irqrestore(&hif->irq_lock, flags);
 
 	gpi_disable(HGPI_BASE_ADDR);
 	writel(readl(HIF_RX_CTRL) & ~HIF_CTRL_BDP_POLL_CTRL_EN, HIF_RX_CTRL);
