@@ -136,7 +136,7 @@ struct pfe_hif {
 
 	int irq;
 	struct device *dev;
-	struct net_device dummy_dev;
+	struct net_device *dummy_dev;
 	struct napi_struct napi;
 };
 

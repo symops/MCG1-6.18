@@ -208,7 +208,7 @@ static void pfe_eth_mdio_exit(void)
 /*
  * Synchronize EMAC speed, duplex, and RGMII TX clock rate with phylib state.
  * Note: clk_set_rate() may sleep, so clock reconfiguration is performed outside
- * the priv->lock spinlock.
+ * the priv->lock spinlock before enabling GEMAC.
  */
 static void pfe_eth_adjust_link(struct net_device *dev)
 {
@@ -216,6 +216,7 @@ static void pfe_eth_adjust_link(struct net_device *dev)
 	struct phy_device *phydev = priv->phydev;
 	unsigned long flags;
 	bool status_change = false;
+	bool need_enable = false;
 	int speed = SPEED_UNKNOWN;
 	int link = 0;
 
@@ -238,9 +239,8 @@ static void pfe_eth_adjust_link(struct net_device *dev)
 
 			gemac_set_speed(priv->EMAC_baseaddr, mac_speed);
 			gemac_set_duplex(priv->EMAC_baseaddr, mac_duplex);
-			/* Re-enable GEMAC on link-up after link-down disabled it. */
 			if (!priv->oldlink)
-				gemac_enable(priv->EMAC_baseaddr);
+				need_enable = true;
 
 			priv->oldduplex = phydev->duplex;
 			priv->oldspeed = phydev->speed;
@@ -271,6 +271,13 @@ static void pfe_eth_adjust_link(struct net_device *dev)
 		else if (speed == SPEED_100)
 			rate = 25000000;
 		clk_set_rate(priv->pfe->clk_gem_tx, rate);
+	}
+
+	if (need_enable) {
+		spin_lock_irqsave(&priv->lock, flags);
+		if (priv->oldlink && !READ_ONCE(priv->closing))
+			gemac_enable(priv->EMAC_baseaddr);
+		spin_unlock_irqrestore(&priv->lock, flags);
 	}
 
 	if (link)
@@ -497,8 +504,12 @@ static void pfe_eth_rx_pkt(void *data, struct page *rx_page,
 
 	BUILD_BUG_ON(PFE_PKT_HEADROOM + PFE_PKT_SIZE +
 		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) > PFE_BUF_SIZE);
+	BUILD_BUG_ON(PFE_RX_MAX_DMA_LEN +
+		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) > PFE_BUF_SIZE);
 
-	if (unlikely(READ_ONCE(priv->closing) || !netif_running(dev))) {
+	if (unlikely(READ_ONCE(priv->closing) || !netif_running(dev) ||
+		     offset > PFE_RX_MAX_DMA_LEN ||
+		     len > PFE_RX_MAX_DMA_LEN - offset)) {
 		page_pool_put_full_page(priv->pfe->hif.rx_pool, rx_page, true);
 		dev_core_stats_rx_dropped_inc(dev);
 		return;
@@ -685,28 +696,57 @@ static int pfe_eth_close(struct net_device *dev)
 	return 0;
 }
 
-static void pfe_eth_unmap_frag_segs(struct device *dma_dev,
-				    const struct pfe_tx_sg_seg *segs,
-				    unsigned int count)
+static void pfe_eth_unmap_segs(struct device *dma_dev,
+			       const struct pfe_tx_sg_seg *segs,
+			       unsigned int count)
 {
 	unsigned int i;
 
 	for (i = 0; i < count; i++) {
-		if (segs[i].map_type == PFE_TX_MAP_PAGE)
+		if (segs[i].map_type == PFE_TX_MAP_SINGLE)
+			dma_unmap_single(dma_dev, segs[i].dma, segs[i].len,
+					 DMA_TO_DEVICE);
+		else if (segs[i].map_type == PFE_TX_MAP_PAGE)
 			dma_unmap_page(dma_dev, segs[i].dma, segs[i].len,
 				       DMA_TO_DEVICE);
 	}
 }
 
-static int pfe_eth_map_skb_frags(struct device *dma_dev,
-				   const struct sk_buff *skb,
-				   struct pfe_tx_sg_seg *frag_segs,
-				   unsigned int max_frag_segs,
-				   unsigned int *nr_frag_segs)
+/*
+ * DMA-map the linear head (including the prepended struct hif_hdr) and any
+ * paged skb fragments into @segs in a single pass.
+ */
+static int pfe_eth_map_skb(struct device *dma_dev,
+			   const struct sk_buff *skb,
+			   u8 *head_ptr, unsigned int head_len,
+			   struct pfe_tx_sg_seg *segs,
+			   unsigned int *nr_segs)
 {
 	unsigned int nr_frags = skb_shinfo(skb)->nr_frags;
 	unsigned int count = 0;
+	unsigned int rem = head_len;
+	u8 *ptr = head_ptr;
 	unsigned int i;
+
+	while (rem > 0) {
+		unsigned int chunk = min_t(unsigned int, rem, PFE_HIF_MAX_BD_LEN);
+
+		if (unlikely(count >= PFE_TX_MAX_SG_DESCS)) {
+			pfe_eth_unmap_segs(dma_dev, segs, count);
+			return -E2BIG;
+		}
+		segs[count].dma = dma_map_single(dma_dev, ptr, chunk,
+						 DMA_TO_DEVICE);
+		if (unlikely(dma_mapping_error(dma_dev, segs[count].dma))) {
+			pfe_eth_unmap_segs(dma_dev, segs, count);
+			return -ENOMEM;
+		}
+		segs[count].len = chunk;
+		segs[count].map_type = PFE_TX_MAP_SINGLE;
+		count++;
+		ptr += chunk;
+		rem -= chunk;
+	}
 
 	for (i = 0; i < nr_frags; i++) {
 		const skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
@@ -717,27 +757,27 @@ static int pfe_eth_map_skb_frags(struct device *dma_dev,
 			unsigned int chunk = min_t(unsigned int, flen,
 						   PFE_HIF_MAX_BD_LEN);
 
-			if (unlikely(count >= max_frag_segs)) {
-				pfe_eth_unmap_frag_segs(dma_dev, frag_segs, count);
+			if (unlikely(count >= PFE_TX_MAX_SG_DESCS)) {
+				pfe_eth_unmap_segs(dma_dev, segs, count);
 				return -E2BIG;
 			}
-			frag_segs[count].dma =
+			segs[count].dma =
 				skb_frag_dma_map(dma_dev, frag, off,
 						 chunk, DMA_TO_DEVICE);
 			if (unlikely(dma_mapping_error(dma_dev,
-						       frag_segs[count].dma))) {
-				pfe_eth_unmap_frag_segs(dma_dev, frag_segs, count);
+						       segs[count].dma))) {
+				pfe_eth_unmap_segs(dma_dev, segs, count);
 				return -ENOMEM;
 			}
-			frag_segs[count].len = chunk;
-			frag_segs[count].map_type = PFE_TX_MAP_PAGE;
+			segs[count].len = chunk;
+			segs[count].map_type = PFE_TX_MAP_PAGE;
 			count++;
 			off += chunk;
 			flen -= chunk;
 		}
 	}
 
-	*nr_frag_segs = count;
+	*nr_segs = count;
 	return 0;
 }
 
@@ -745,11 +785,9 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 	struct device *dma_dev = priv->pfe->hif.dev;
-	struct pfe_tx_sg_seg frag_segs[PFE_TX_MAX_SG_DESCS - 1];
-	unsigned int nr_frag_segs = 0;
+	struct pfe_tx_sg_seg segs[PFE_TX_MAX_SG_DESCS];
+	unsigned int nr_segs = 0;
 	unsigned int pkt_len;
-	unsigned int head_descs;
-	unsigned int req_descs;
 	unsigned int avail;
 	u32 ctrl = 0;
 	int rc;
@@ -777,37 +815,30 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 	if (unlikely(skb_cow_head(skb, sizeof(struct hif_hdr)) < 0))
 		goto drop_skb;
 
-	head_descs = DIV_ROUND_UP(sizeof(struct hif_hdr) + skb_headlen(skb),
-				  PFE_HIF_MAX_BD_LEN);
-	if (unlikely(head_descs > PFE_TX_MAX_SG_DESCS))
+	hif_lib_prepare_hdr(skb->data, PFE_CL_GEM0, PFE_ETH_TXQ, ctrl);
+
+	rc = pfe_eth_map_skb(dma_dev, skb,
+			     skb->data - sizeof(struct hif_hdr),
+			     skb_headlen(skb) + sizeof(struct hif_hdr),
+			     segs, &nr_segs);
+	if (unlikely(rc))
 		goto drop_skb;
 
-	if (skb_is_nonlinear(skb)) {
-		rc = pfe_eth_map_skb_frags(dma_dev, skb, frag_segs,
-					   PFE_TX_MAX_SG_DESCS - head_descs,
-					   &nr_frag_segs);
-		if (unlikely(rc))
-			goto drop_skb;
-	}
-
-	req_descs = head_descs + nr_frag_segs;
 	avail = hif_lib_tx_avail(&priv->client);
-	if (unlikely(avail < req_descs))
+	if (unlikely(avail < nr_segs))
 		avail = pfe_eth_poll_tx(priv, HIF_TX_DESC_NT,
-					max_t(unsigned int, PFE_TX_STOP_THRES, req_descs),
+					max_t(unsigned int, PFE_TX_STOP_THRES, nr_segs),
 					true, true);
-	if (unlikely(avail < req_descs)) {
-		pfe_eth_unmap_frag_segs(dma_dev, frag_segs, nr_frag_segs);
+	if (unlikely(avail < nr_segs)) {
+		pfe_eth_unmap_segs(dma_dev, segs, nr_segs);
 		if (netif_queue_stopped(dev))
 			return NETDEV_TX_BUSY;
 		goto drop_skb;
 	}
 
-	rc = hif_lib_xmit_pkt_sg(&priv->client, PFE_ETH_TXQ,
-				 skb->data, skb_headlen(skb),
-				 frag_segs, nr_frag_segs, ctrl, skb, dev);
+	rc = hif_lib_xmit_pkt_sg(&priv->client, segs, nr_segs, skb, dev);
 	if (unlikely(rc)) {
-		pfe_eth_unmap_frag_segs(dma_dev, frag_segs, nr_frag_segs);
+		pfe_eth_unmap_segs(dma_dev, segs, nr_segs);
 		/* Never return NETDEV_TX_BUSY unless the queue is stopped. */
 		if (rc == -EBUSY && netif_queue_stopped(dev))
 			return NETDEV_TX_BUSY;
@@ -819,7 +850,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 	 * Reclaim and unmask TX IRQ when ring space nears stop threshold OR
 	 * when BQL (netdev_sent_queue) stopped the xmit queue.
 	 */
-	if (unlikely(avail - req_descs < PFE_TX_STOP_THRES * 2 ||
+	if (unlikely(hif_lib_tx_avail(&priv->client) < PFE_TX_STOP_THRES * 2 ||
 		     netif_xmit_stopped(netdev_get_tx_queue(dev, 0))))
 		pfe_eth_poll_tx(priv, PFE_ETH_TX_FREE_MAX,
 				PFE_TX_STOP_THRES, false, true);

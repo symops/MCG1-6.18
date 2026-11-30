@@ -68,7 +68,8 @@ extern unsigned int pfe_pkt_headroom;
 static inline void hif_lib_prepare_hdr(void *head_data, unsigned int client_id,
 				       unsigned int qno, u32 client_ctrl)
 {
-	struct hif_hdr *pkt_hdr = head_data - sizeof(struct hif_hdr);
+	struct hif_hdr *pkt_hdr =
+		(struct hif_hdr *)((u8 *)head_data - sizeof(struct hif_hdr));
 
 	pkt_hdr->client_id = client_id;
 	pkt_hdr->qNo = qno;

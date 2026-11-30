@@ -321,10 +321,12 @@ void pfe_hif_release_tx_irq(struct pfe_hif *hif, unsigned int client_id)
 	spin_lock_irqsave(&hif->irq_lock, flags);
 	if (__test_and_clear_bit(client_id, &hif->tx_irq_clients) &&
 	    !hif->tx_irq_clients) {
-		if (hif->int_en_cache & HIF_TXPKT_INT_EN)
-			pfe_hif_set_int_enable_locked(hif,
-						      hif->int_en_cache &
-						      ~HIF_TXPKT_INT_EN);
+		u32 mask = hif->int_en_cache & ~HIF_TXPKT_INT_EN;
+
+		if (!(mask & (HIF_RXPKT_INT_EN | HIF_TXPKT_INT_EN)))
+			mask &= ~HIF_INT_EN;
+		if (mask != hif->int_en_cache)
+			pfe_hif_set_int_enable_locked(hif, mask);
 	}
 	spin_unlock_irqrestore(&hif->irq_lock, flags);
 }
@@ -696,9 +698,11 @@ static int pfe_hif_rx_poll(struct napi_struct *napi, int budget)
 
 			spin_lock_irqsave(&hif->irq_lock, flags);
 			WRITE_ONCE(hif->rx_oom_stalled, true);
-			unmask = (hif->int_en_cache & ~HIF_RXPKT_INT_EN) | HIF_INT_EN;
+			unmask = hif->int_en_cache & ~HIF_RXPKT_INT_EN;
 			if (hif->tx_irq_clients)
-				unmask |= HIF_TXPKT_INT_EN;
+				unmask |= HIF_INT_EN | HIF_TXPKT_INT_EN;
+			else
+				unmask &= ~HIF_INT_EN;
 			pfe_hif_set_int_enable_locked(hif, unmask);
 			spin_unlock_irqrestore(&hif->irq_lock, flags);
 
@@ -737,7 +741,7 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 
 	spin_lock(&hif->irq_lock);
 	int_enable_mask = hif->int_en_cache;
-	if (!(int_status & int_enable_mask)) {
+	if (!(int_status & (int_enable_mask & ~HIF_INT_EN))) {
 		spin_unlock(&hif->irq_lock);
 		return IRQ_NONE;
 	}
@@ -752,6 +756,8 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 		int_status &= ~HIF_TXPKT_INT;
 		int_enable_mask &= ~HIF_TXPKT_INT_EN;
 	}
+	if (!(int_enable_mask & (HIF_RXPKT_INT_EN | HIF_TXPKT_INT_EN)))
+		int_enable_mask &= ~HIF_INT_EN;
 
 	pfe_hif_set_int_enable_locked(hif, int_enable_mask);
 	spin_unlock(&hif->irq_lock);
@@ -848,11 +854,14 @@ int pfe_hif_init(struct pfe *pfe)
 	INIT_DELAYED_WORK(&hif->rx_oom_work, pfe_hif_rx_oom_work);
 
 	/*
-	 * Initialize dummy_dev and hif->napi BEFORE pfe_hif_lib_init() so
-	 * page_pool_create() receives a valid, registered napi_struct pointer.
+	 * Allocate dummy_dev and initialize hif->napi BEFORE pfe_hif_lib_init()
+	 * so page_pool_create() receives a valid, registered napi_struct pointer.
 	 */
-	init_dummy_netdev(&hif->dummy_dev);
-	netif_napi_add_weight(&hif->dummy_dev, &hif->napi, pfe_hif_rx_poll,
+	hif->dummy_dev = alloc_netdev_dummy(0);
+	if (!hif->dummy_dev)
+		return -ENOMEM;
+
+	netif_napi_add_weight(hif->dummy_dev, &hif->napi, pfe_hif_rx_poll,
 			      HIF_RX_POLL_WEIGHT);
 
 	rc = pfe_hif_lib_init(pfe);
@@ -896,6 +905,8 @@ err_lib_exit:
 	pfe_hif_lib_exit(pfe);
 err_napi_del:
 	netif_napi_del(&hif->napi);
+	free_netdev(hif->dummy_dev);
+	hif->dummy_dev = NULL;
 	return rc;
 }
 
@@ -927,4 +938,8 @@ void pfe_hif_exit(struct pfe *pfe)
 	hif_exit_buffers(hif);
 	pfe_hif_lib_exit(pfe);
 	netif_napi_del(&hif->napi);
+	if (hif->dummy_dev) {
+		free_netdev(hif->dummy_dev);
+		hif->dummy_dev = NULL;
+	}
 }
