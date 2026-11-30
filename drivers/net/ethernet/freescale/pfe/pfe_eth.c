@@ -406,6 +406,7 @@ static void __pfe_eth_update_txq_locked(struct pfe_eth_priv_s *priv,
 	if (unlikely(netif_queue_stopped(dev)) &&
 	    avail >= priv->tx_wake_thres) {
 		priv->tx_wake_thres = PFE_TX_WAKE_THRES;
+		priv->sw_stats.tx_queue_wakes++;
 		netif_wake_queue(dev);
 	}
 
@@ -416,8 +417,10 @@ static void __pfe_eth_update_txq_locked(struct pfe_eth_priv_s *priv,
 		if (unlikely(avail < stop_thres) ||
 		    (force_stop && avail < wake_thres)) {
 			priv->tx_wake_thres = wake_thres;
-			if (!netif_queue_stopped(dev))
+			if (!netif_queue_stopped(dev)) {
 				netif_stop_queue(dev);
+				priv->sw_stats.tx_queue_stops++;
+			}
 			__pfe_eth_set_tx_irq_locked(priv, true);
 
 			/*
@@ -439,10 +442,26 @@ static void __pfe_eth_update_txq_locked(struct pfe_eth_priv_s *priv,
 			if (unlikely(netif_queue_stopped(dev)) &&
 			    avail >= priv->tx_wake_thres) {
 				priv->tx_wake_thres = PFE_TX_WAKE_THRES;
+				priv->sw_stats.tx_queue_wakes++;
 				netif_wake_queue(dev);
 			}
 		} else if (unlikely(netif_xmit_stopped(txq))) {
+			struct pfe_tx_done_batch recheck;
+
 			__pfe_eth_set_tx_irq_locked(priv, true);
+			/* A completion may have raced with the unmask. */
+			hif_tx_done_process(&priv->pfe->hif, TX_FREE_MAX_COUNT,
+					    &recheck);
+			if (recheck.pkts && likely(priv->tx_wake_thres))
+				netdev_completed_queue(dev, recheck.pkts,
+						       recheck.bytes);
+			avail = hif_lib_tx_avail(&priv->client);
+			if (unlikely(netif_queue_stopped(dev)) &&
+			    avail >= priv->tx_wake_thres) {
+				priv->tx_wake_thres = PFE_TX_WAKE_THRES;
+				priv->sw_stats.tx_queue_wakes++;
+				netif_wake_queue(dev);
+			}
 		}
 	}
 
@@ -665,15 +684,9 @@ static int pfe_eth_close(struct net_device *dev)
 	netif_tx_disable(dev);
 
 	/*
-	 * Stop and disconnect PHY BEFORE disabling GEMAC so phylib cannot run
-	 * pfe_eth_adjust_link() concurrently and re-enable GEMAC during close.
+	 * Drain in-flight TX while the PFE can still transmit: disabling
+	 * GEMAC/EGPI first can leave the ring full until the drain times out.
 	 */
-	if (priv->phydev)
-		pfe_phy_exit(dev);
-
-	pfe_eth_stop(priv);
-
-	/* Drain in-flight TX descriptors owned by GEM0 before unregistering. */
 	while (hif_lib_tx_pending(&priv->client) && retries-- > 0) {
 		struct pfe_tx_done_batch batch;
 
@@ -690,6 +703,15 @@ static int pfe_eth_close(struct net_device *dev)
 	if (unlikely(hif_lib_tx_pending(&priv->client)))
 		netdev_warn(dev, "closing with %u pending TX descriptors\n",
 			    hif_lib_tx_pending(&priv->client));
+
+	/*
+	 * Stop and disconnect PHY BEFORE disabling GEMAC so phylib cannot run
+	 * pfe_eth_adjust_link() concurrently and re-enable GEMAC during close.
+	 */
+	if (priv->phydev)
+		pfe_phy_exit(dev);
+
+	pfe_eth_stop(priv);
 
 	/* Unregisters client, runs synchronize_rcu(), and calls napi_synchronize(). */
 	hif_lib_client_unregister(&priv->client);
@@ -826,6 +848,22 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 			     skb->data - sizeof(struct hif_hdr),
 			     skb_headlen(skb) + sizeof(struct hif_hdr),
 			     segs, &nr_segs);
+	if (unlikely(rc == -E2BIG)) {
+		/*
+		 * Too many SG segments for the ring. Linearize once and retry
+		 * instead of silently dropping the frame.
+		 */
+		priv->sw_stats.tx_sg_linearized++;
+		if (skb_linearize(skb))
+			goto drop_skb;
+		if (skb_cow_head(skb, sizeof(struct hif_hdr)) < 0)
+			goto drop_skb;
+		hif_lib_prepare_hdr(skb->data, PFE_CL_GEM0, PFE_ETH_TXQ, ctrl);
+		rc = pfe_eth_map_skb(dma_dev, skb,
+				     skb->data - sizeof(struct hif_hdr),
+				     skb_headlen(skb) + sizeof(struct hif_hdr),
+				     segs, &nr_segs);
+	}
 	if (unlikely(rc))
 		goto drop_skb;
 
@@ -836,6 +874,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 					true, true);
 	if (unlikely(avail < nr_segs)) {
 		pfe_eth_unmap_segs(dma_dev, segs, nr_segs);
+		priv->sw_stats.tx_busy_retries++;
 		if (netif_queue_stopped(dev))
 			return NETDEV_TX_BUSY;
 		goto drop_skb;
@@ -845,9 +884,16 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 	if (unlikely(rc)) {
 		pfe_eth_unmap_segs(dma_dev, segs, nr_segs);
 		/* Never return NETDEV_TX_BUSY unless the queue is stopped. */
-		if (rc == -EBUSY && netif_queue_stopped(dev))
+		if (rc == -EBUSY && netif_queue_stopped(dev)) {
+			priv->sw_stats.tx_busy_retries++;
 			return NETDEV_TX_BUSY;
+		}
 		goto drop_skb;
+	}
+
+	if (nr_segs > 1) {
+		priv->sw_stats.tx_sg_pkts++;
+		priv->sw_stats.tx_sg_frags += nr_segs - 1;
 	}
 
 	dev_sw_netstats_tx_add(dev, 1, pkt_len);
@@ -873,6 +919,7 @@ static void pfe_eth_tx_timeout(struct net_device *dev, unsigned int txqueue)
 	struct pfe_hif *hif = &priv->pfe->hif;
 
 	(void)txqueue;
+	priv->sw_stats.tx_timeouts++;
 	netdev_warn(dev, "TX timeout (pending=%u avail=%u send=%u clean=%u)\n",
 		    hif_lib_tx_pending(&priv->client), READ_ONCE(hif->TxAvail),
 		    READ_ONCE(hif->Txtosend), READ_ONCE(hif->Txtoclean));
@@ -1024,10 +1071,95 @@ static const struct net_device_ops pfe_netdev_ops = {
 	.ndo_eth_ioctl = phy_do_ioctl,
 };
 
+static const char pfe_ethtool_stat_names[][ETH_GSTRING_LEN] = {
+	"tx_sg_pkts",
+	"tx_sg_frags",
+	"tx_sg_linearized",
+	"tx_queue_stops",
+	"tx_queue_wakes",
+	"tx_busy_retries",
+	"tx_timeouts",
+	"tx_ring_avail",
+	"hif_tx_avail",
+	"hif_tx_irq_count",
+	"hif_napi_sched",
+	"hif_napi_poll",
+	"hif_napi_packets",
+	"hif_napi_descs",
+	"hif_napi_full_budget",
+	"hif_napi_client_full",
+};
+
+static int pfe_ethtool_get_sset_count(struct net_device *dev, int sset)
+{
+	if (sset != ETH_SS_STATS)
+		return -EOPNOTSUPP;
+
+	return ARRAY_SIZE(pfe_ethtool_stat_names);
+}
+
+static void pfe_ethtool_get_strings(struct net_device *dev, u32 stringset, u8 *data)
+{
+	if (stringset == ETH_SS_STATS)
+		memcpy(data, pfe_ethtool_stat_names,
+		       sizeof(pfe_ethtool_stat_names));
+}
+
+static void pfe_ethtool_get_stats(struct net_device *dev,
+				  struct ethtool_stats *stats, u64 *data)
+{
+	struct pfe_eth_priv_s *priv = netdev_priv(dev);
+	struct pfe_hif *hif = &priv->pfe->hif;
+	int i = 0;
+
+	data[i++] = priv->sw_stats.tx_sg_pkts;
+	data[i++] = priv->sw_stats.tx_sg_frags;
+	data[i++] = priv->sw_stats.tx_sg_linearized;
+	data[i++] = priv->sw_stats.tx_queue_stops;
+	data[i++] = priv->sw_stats.tx_queue_wakes;
+	data[i++] = priv->sw_stats.tx_busy_retries;
+	data[i++] = priv->sw_stats.tx_timeouts;
+	data[i++] = hif_lib_tx_avail(&priv->client);
+	data[i++] = READ_ONCE(hif->TxAvail);
+	data[i++] = READ_ONCE(hif->tx_irq_count);
+	data[i++] = hif->napi_counters[NAPI_SCHED_COUNT];
+	data[i++] = hif->napi_counters[NAPI_POLL_COUNT];
+	data[i++] = hif->napi_counters[NAPI_PACKET_COUNT];
+	data[i++] = hif->napi_counters[NAPI_DESC_COUNT];
+	data[i++] = hif->napi_counters[NAPI_FULL_BUDGET_COUNT];
+	data[i++] = hif->napi_counters[NAPI_CLIENT_FULL_COUNT];
+}
+
+static void pfe_eth_get_wol(struct net_device *dev, struct ethtool_wolinfo *wol)
+{
+	memset(wol, 0, sizeof(*wol));
+	if (dev->phydev)
+		phy_ethtool_get_wol(dev->phydev, wol);
+}
+
+static int pfe_eth_set_wol(struct net_device *dev, struct ethtool_wolinfo *wol)
+{
+	int err;
+
+	if (!dev->phydev)
+		return -EOPNOTSUPP;
+
+	err = phy_ethtool_set_wol(dev->phydev, wol);
+	if (!err)
+		device_set_wakeup_enable(&dev->dev, wol->wolopts != 0);
+
+	return err;
+}
+
 static const struct ethtool_ops pfe_ethtool_ops = {
 	.get_link = ethtool_op_get_link,
 	.get_link_ksettings = phy_ethtool_get_link_ksettings,
 	.set_link_ksettings = phy_ethtool_set_link_ksettings,
+	.get_wol = pfe_eth_get_wol,
+	.set_wol = pfe_eth_set_wol,
+	.get_sset_count = pfe_ethtool_get_sset_count,
+	.get_strings = pfe_ethtool_get_strings,
+	.get_ethtool_stats = pfe_ethtool_get_stats,
 };
 
 static void pfe_eth_extphy_clk_release(void *data)
@@ -1040,6 +1172,16 @@ static void pfe_eth_extphy_clk_release(void *data)
 
 static u8 pfe_boot_mac0[ETH_ALEN];
 static bool pfe_boot_mac0_valid;
+
+/*
+ * Board default for GEM0. The DT carries no local-mac-address and the
+ * bootloader does not pass mac_addr=, so without this fallback the interface
+ * would get a random address on every boot. The mac_addr= parameter and the
+ * DT property still take precedence.
+ */
+static const u8 pfe_default_mac[ETH_ALEN] = {
+	0x00, 0x90, 0xa9, 0x3a, 0x34, 0x86
+};
 
 static char pfe_boot_mac_param[64];
 module_param_string(mac_addr, pfe_boot_mac_param, sizeof(pfe_boot_mac_param), 0444);
@@ -1144,7 +1286,7 @@ static int pfe_eth_probe_gem0(struct pfe *pfe, struct device_node *np)
 	if (pfe_boot_mac0_valid) {
 		eth_hw_addr_set(dev, pfe_boot_mac0);
 	} else if (of_get_ethdev_address(np, dev)) {
-		eth_hw_addr_random(dev);
+		eth_hw_addr_set(dev, pfe_default_mac);
 	}
 
 	pfe_gem0_netdev = dev;

@@ -205,16 +205,13 @@ int pfe_hif_lib_init(struct pfe *pfe)
 	BUILD_BUG_ON(!IS_ALIGNED(PFE_BUF_SIZE, SMP_CACHE_BYTES));
 
 	/*
-	 * pfe_platform_probe() calls this once before pfe_hif_init(), and
-	 * pfe_hif_init() calls it again after the NAPI instance exists. Drop any
-	 * previous pool so the surviving one is created with a valid napi
-	 * pointer; the early pool has no pages yet, so this is cheap and does
-	 * not leak page_pool state.
+	 * pfe_platform_probe() calls this before pfe_hif_init(), when
+	 * pfe->hif.napi has not been registered yet. Creating a page_pool with
+	 * an unregistered napi pointer is not safe, so defer the allocation:
+	 * pfe_hif_init() calls us again after netif_napi_add_weight().
 	 */
-	if (pfe->hif.rx_pool) {
-		page_pool_destroy(pfe->hif.rx_pool);
-		pfe->hif.rx_pool = NULL;
-	}
+	if (!pfe->hif.dummy_dev)
+		return 0;
 
 	pool = page_pool_create(&pp_params);
 	if (IS_ERR(pool))

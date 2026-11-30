@@ -15,6 +15,7 @@
  *    before BMU1/BMU2 are disabled and reset.
  */
 
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -379,8 +380,14 @@ static void __hif_tx_done_process(struct pfe_hif *hif, int count,
 			sw->skb = NULL;
 			sw->pkt_bytes = 0;
 
+			/*
+			 * Only the current generation may decrement: a late completion
+			 * from a previous open() must not eat into the new session's
+			 * in-flight count.
+			 */
 			if (likely(cid < HIF_CLIENTS_MAX) &&
-			    hif->client_tx_pending[cid] > 0)
+			    hif->client_tx_pending[cid] > 0 &&
+			    sw->client_gen == hif->client_gen[cid])
 				hif->client_tx_pending[cid]--;
 
 			if (cid == PFE_CL_GEM0 && batch->active &&
@@ -478,7 +485,8 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 		 */
 		ctrl = BD_CTRL_DESC_EN | BD_BUF_LEN(segs[i].len);
 		if (is_last)
-			ctrl |= BD_CTRL_LIFM | BD_CTRL_BRFETCH_DISABLE |
+			ctrl |= BD_CTRL_LIFM | BD_CTRL_PKT_INT_EN |
+				BD_CTRL_BRFETCH_DISABLE |
 				BD_CTRL_RTFETCH_DISABLE | BD_CTRL_PARSE_DISABLE;
 
 		/*
@@ -497,7 +505,8 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 		u32 first_ctrl = BD_CTRL_DESC_EN | BD_BUF_LEN(segs[0].len);
 
 		if (nr_segs == 1)
-			first_ctrl |= BD_CTRL_LIFM | BD_CTRL_BRFETCH_DISABLE |
+			first_ctrl |= BD_CTRL_LIFM | BD_CTRL_PKT_INT_EN |
+				      BD_CTRL_BRFETCH_DISABLE |
 				      BD_CTRL_RTFETCH_DISABLE |
 				      BD_CTRL_PARSE_DISABLE;
 
@@ -595,6 +604,8 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 		/* Order subsequent descriptor/sw_desc reads after observing !DESC_EN. */
 		dma_rmb();
 
+		hif->napi_counters[NAPI_DESC_COUNT]++;
+
 		if (unlikely(hif->rx_drop_multi_bd)) {
 			if (ctrl & BD_CTRL_LIFM)
 				hif->rx_drop_multi_bd = false;
@@ -670,6 +681,7 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 			       pkt_hdr->client_ctrl | (pkt_hdr->client_ctrl1 << 16));
 
 		work_done++;
+		hif->napi_counters[NAPI_PACKET_COUNT]++;
 		if (unlikely(!sw->page)) {
 			*rx_stall = true;
 			break;
@@ -696,11 +708,16 @@ static int pfe_hif_rx_poll(struct napi_struct *napi, int budget)
 	bool tx_more;
 	unsigned long flags;
 
+	hif->napi_counters[NAPI_POLL_COUNT]++;
+
 	hif_tx_done_process(hif, TX_FREE_MAX_COUNT, &tx_batch);
 	pfe_tx_dispatch_batch(hif, &tx_batch);
 	tx_more = (tx_batch.total_reclaimed >= TX_FREE_MAX_COUNT);
 
 	work_done = pfe_hif_rx_process(hif, budget, &rx_stall);
+
+	if (unlikely(rx_stall))
+		hif->napi_counters[NAPI_CLIENT_FULL_COUNT]++;
 
 	/*
 	 * On RX OOM stall, back off NAPI so ksoftirqd does not spin at 100% CPU
@@ -742,6 +759,7 @@ static int pfe_hif_rx_poll(struct napi_struct *napi, int budget)
 		return work_done;
 	}
 
+	hif->napi_counters[NAPI_FULL_BUDGET_COUNT]++;
 	return budget;
 }
 
@@ -750,7 +768,6 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 	struct pfe_hif *hif = (struct pfe_hif *)dev_id;
 	u32 int_status;
 	u32 int_enable_mask;
-	u32 ack_mask;
 
 	(void)irq;
 	int_status = readl(HIF_INT_SRC);
@@ -763,26 +780,31 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 	/* Mask the sources we are about to service; NAPI re-enables them. */
 	if (int_status & HIF_RXPKT_INT)
 		int_enable_mask &= ~HIF_RXPKT_INT_EN;
-	if (int_status & HIF_TXPKT_INT)
+	if (int_status & HIF_TXPKT_INT) {
+		hif->tx_irq_count++;
 		int_enable_mask &= ~HIF_TXPKT_INT_EN;
+	}
 	if (!(int_enable_mask & (HIF_RXPKT_INT_EN | HIF_TXPKT_INT_EN)))
 		int_enable_mask &= ~HIF_INT_EN;
 
 	pfe_hif_set_int_enable_locked(hif, int_enable_mask);
-	spin_unlock(&hif->irq_lock);
 
 	/*
 	 * Acknowledge every bit we observed, including unknown ones: a pending
 	 * source left unacked would keep the level-triggered line asserted and
-	 * cause an interrupt storm.
+	 * cause an interrupt storm. Do this under irq_lock so a concurrent
+	 * pfe_hif_request_tx_irq() cannot unmask TXPKT between the mask update
+	 * and the ack and lose the completion.
 	 */
-	ack_mask = int_status;
+	writel(int_status, HIF_INT_SRC);
+	spin_unlock(&hif->irq_lock);
+
 	if (unlikely(int_status & ~(HIF_INT | HIF_RXPKT_INT | HIF_TXPKT_INT)))
 		dev_err_ratelimited(hif->dev, "%s: unhandled HIF interrupt %#x\n",
 				    __func__,
 				    int_status & ~(HIF_INT | HIF_RXPKT_INT | HIF_TXPKT_INT));
-	writel(ack_mask, HIF_INT_SRC);
 
+	hif->napi_counters[NAPI_SCHED_COUNT]++;
 	if (napi_schedule_prep(&hif->napi))
 		__napi_schedule(&hif->napi);
 
@@ -791,15 +813,15 @@ static irqreturn_t hif_isr(int irq, void *dev_id)
 
 static void hif_wait_dma_idle(struct pfe_hif *hif)
 {
-	u32 val;
-
-	if (readl_poll_timeout(HIF_RX_STATUS, val, !(val & 0x7),
-			       HIF_DMA_STOP_POLL_US, HIF_DMA_STOP_TIMEOUT_US))
-		dev_warn(hif->dev, "HIF RX DMA did not go idle (status=%#x)\n", val);
-
-	if (readl_poll_timeout(HIF_TX_STATUS, val, !(val & 0x7),
-			       HIF_DMA_STOP_POLL_US, HIF_DMA_STOP_TIMEOUT_US))
-		dev_warn(hif->dev, "HIF TX DMA did not go idle (status=%#x)\n", val);
+	/*
+	 * HIF_TX/RX_STATUS low bits are not a DMA-idle indicator: they read
+	 * back non-zero (0x8e04 / 0xf8016) even after both channels are
+	 * disabled, and the vendor driver never polls them -- it writes 0 to
+	 * HIF_TX/RX_CTRL and frees the rings. Keep a short grace period for
+	 * any in-flight burst instead of waiting on a misleading bit.
+	 */
+	(void)hif;
+	msleep(10);
 }
 
 void hif_process_client_req(struct pfe_hif *hif, int req, int data1)
@@ -889,6 +911,10 @@ int pfe_hif_init(struct pfe *pfe)
 	 * can schedule NAPI cleanly.
 	 */
 	napi_enable(&hif->napi);
+
+	/* Quiesce anything the bootloader left behind before taking the IRQ. */
+	writel(0, HIF_INT_ENABLE);
+	writel(0xffffffff, HIF_INT_SRC);
 
 	rc = pfe_hif_alloc_irq(pfe);
 	if (rc)

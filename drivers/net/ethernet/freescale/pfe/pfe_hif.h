@@ -88,6 +88,17 @@ struct pfe_tx_done_batch {
 	unsigned int total_reclaimed;
 };
 
+/* ethtool counters: keep the order in sync with pfe_ethtool_stat_names[]. */
+enum {
+	NAPI_SCHED_COUNT = 0,
+	NAPI_POLL_COUNT,
+	NAPI_PACKET_COUNT,
+	NAPI_DESC_COUNT,
+	NAPI_FULL_BUDGET_COUNT,
+	NAPI_CLIENT_FULL_COUNT,
+	NAPI_MAX_COUNT
+};
+
 struct pfe_hif {
 	/*
 	 * Lock hierarchy (outer -> inner):
@@ -121,6 +132,9 @@ struct pfe_hif {
 	unsigned int client_tx_pending[HIF_CLIENTS_MAX];
 	u8 client_gen[HIF_CLIENTS_MAX];
 	unsigned long tx_irq_clients;
+	u32 tx_irq_count;
+
+	unsigned int napi_counters[NAPI_MAX_COUNT];
 
 	int irq;
 	struct device *dev;

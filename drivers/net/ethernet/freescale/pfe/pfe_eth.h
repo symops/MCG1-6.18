@@ -51,6 +51,16 @@
 #define EMAC_SPEC_ADDR_MAX	32
 #endif
 
+struct pfe_eth_sw_stats {
+	u64 tx_sg_pkts;
+	u64 tx_sg_frags;
+	u64 tx_sg_linearized;
+	u64 tx_queue_stops;
+	u64 tx_queue_wakes;
+	u64 tx_busy_retries;
+	u64 tx_timeouts;
+};
+
 struct pfe_eth_priv_s {
 	struct pfe *pfe;
 	struct hif_client_s client;
@@ -77,6 +87,8 @@ struct pfe_eth_priv_s {
 	int oldspeed;
 	int oldduplex;
 	int oldlink;
+
+	struct pfe_eth_sw_stats sw_stats;
 };
 
 int pfe_eth_init(struct pfe *pfe);
