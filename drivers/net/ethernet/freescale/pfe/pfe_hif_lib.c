@@ -113,6 +113,8 @@ unsigned int hif_lib_tx_pending(struct hif_client_s *client)
 int hif_lib_xmit_pkt_sg(struct hif_client_s *client,
 			const struct pfe_tx_sg_seg *segs,
 			unsigned int nr_segs,
+			const struct hif_tso_hdr *tso,
+			unsigned int nr_tso,
 			struct sk_buff *skb, struct net_device *dev)
 {
 	struct pfe_hif *hif;
@@ -146,8 +148,14 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client,
 	}
 	for (i = 0; i < nr_segs; i++) {
 		if (unlikely(!segs[i].len ||
-			     segs[i].len > BD_CTRL_BUFLEN_MASK ||
-			     upper_32_bits(segs[i].dma) ||
+			     segs[i].len > BD_CTRL_BUFLEN_MASK)) {
+			rc = -EINVAL;
+			goto err_unlock;
+		}
+		/* TSO header slots live in coherent RAM and are never unmapped. */
+		if (segs[i].map_type == PFE_TX_MAP_TSO_HDR)
+			continue;
+		if (unlikely(upper_32_bits(segs[i].dma) ||
 			     upper_32_bits(segs[i].dma + segs[i].len - 1))) {
 			rc = -EINVAL;
 			goto err_unlock;
@@ -159,7 +167,7 @@ int hif_lib_xmit_pkt_sg(struct hif_client_s *client,
 		netdev_sent_queue(dev, skb_len);
 	}
 
-	rc = __hif_xmit_pkt_sg(hif, client->id, segs, nr_segs, skb);
+	rc = __hif_xmit_pkt_sg(hif, client->id, segs, nr_segs, tso, nr_tso, skb);
 	if (unlikely(rc)) {
 		if (dev && skb)
 			netdev_completed_queue(dev, 1, skb_len);

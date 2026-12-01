@@ -184,6 +184,8 @@ static void hif_rx_desc_exit(struct pfe_hif *hif)
 static int hif_tx_desc_init(struct pfe_hif *hif)
 {
 	struct hif_desc *desc;
+	dma_addr_t tso_p = 0;
+	size_t tso_size;
 	int i;
 
 	hif->Txtosend = 0;
@@ -193,6 +195,30 @@ static int hif_tx_desc_init(struct pfe_hif *hif)
 				  GFP_KERNEL);
 	if (!hif->tx_sw_desc)
 		return -ENOMEM;
+
+	/*
+	 * One TSO header slot per TX descriptor, in 32-bit addressable coherent
+	 * memory because the HIF reads them as descriptor payloads directly.
+	 */
+	tso_size = hif->TxRingSize * sizeof(struct hif_tso_hdr);
+	hif->tso_hdr_v = dma_alloc_coherent(hif->dev, tso_size, &tso_p,
+					    GFP_KERNEL);
+	if (!hif->tso_hdr_v) {
+		kfree(hif->tx_sw_desc);
+		hif->tx_sw_desc = NULL;
+		return -ENOMEM;
+	}
+	if (upper_32_bits(tso_p) || upper_32_bits(tso_p + tso_size - 1)) {
+		dev_err(hif->dev,
+			"%s: TSO header DMA %pad exceeds 32-bit HIF limit\n",
+			__func__, &tso_p);
+		dma_free_coherent(hif->dev, tso_size, hif->tso_hdr_v, tso_p);
+		hif->tso_hdr_v = NULL;
+		kfree(hif->tx_sw_desc);
+		hif->tx_sw_desc = NULL;
+		return -EOVERFLOW;
+	}
+	hif->tso_hdr_p = tso_p;
 
 	desc = hif->TxBase;
 	for (i = 0; i < hif->TxRingSize; i++) {
@@ -247,6 +273,15 @@ static void hif_tx_desc_exit(struct pfe_hif *hif)
 
 	kfree(hif->tx_sw_desc);
 	hif->tx_sw_desc = NULL;
+
+	if (hif->tso_hdr_v) {
+		dma_free_coherent(hif->dev,
+				  hif->TxRingSize * sizeof(struct hif_tso_hdr),
+				  hif->tso_hdr_v,
+				  hif->tso_hdr_p);
+		hif->tso_hdr_v = NULL;
+		hif->tso_hdr_p = 0;
+	}
 }
 
 static int hif_init_buffers(struct pfe_hif *hif)
@@ -452,10 +487,13 @@ void pfe_tx_dispatch_batch(struct pfe_hif *hif,
  */
 int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 		      const struct pfe_tx_sg_seg *segs, unsigned int nr_segs,
+		      const struct hif_tso_hdr *tso, unsigned int nr_tso,
 		      struct sk_buff *skb)
 {
 	u32 ring_mask = hif->TxRingSize - 1;
 	u32 start_idx;
+	u32 head_ctrl;
+	unsigned int tso_idx = 0;
 	unsigned int i;
 
 	lockdep_assert_held(&hif->tx_lock);
@@ -467,16 +505,30 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 		return -ENODEV;
 	if (unlikely(hif->TxAvail < nr_segs))
 		return -EBUSY;
+	if (unlikely(nr_tso && (!tso || !hif->tso_hdr_v)))
+		return -EINVAL;
 
 	for (i = 0; i < nr_segs; i++) {
 		if (unlikely(!segs[i].len ||
-			     segs[i].len > BD_CTRL_BUFLEN_MASK ||
-			     upper_32_bits(segs[i].dma) ||
+			     segs[i].len > BD_CTRL_BUFLEN_MASK))
+			return -EINVAL;
+		if (segs[i].map_type == PFE_TX_MAP_TSO_HDR) {
+			if (unlikely(tso_idx >= nr_tso ||
+				     segs[i].len != sizeof(struct hif_tso_hdr)))
+				return -EINVAL;
+			tso_idx++;
+			continue;
+		}
+		if (unlikely(upper_32_bits(segs[i].dma) ||
 			     upper_32_bits(segs[i].dma + segs[i].len - 1)))
 			return -EINVAL;
 	}
+	if (unlikely(tso_idx != nr_tso))
+		return -EINVAL;
 
 	start_idx = hif->Txtosend;
+	tso_idx = 0;
+	head_ctrl = 0;
 
 	for (i = 0; i < nr_segs; i++) {
 		u32 idx = (start_idx + i) & ring_mask;
@@ -485,26 +537,47 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 		bool is_last = (i == nr_segs - 1);
 		u32 ctrl;
 
-		sw->dma = segs[i].dma;
-		sw->len = segs[i].len;
-		sw->map_type = segs[i].map_type;
 		sw->client_id = client_id;
 		sw->client_gen = hif->client_gen[client_id];
 		sw->skb = is_last ? skb : NULL;
 		sw->pkt_bytes = (is_last && skb) ? skb->len : 0;
 
-		WRITE_ONCE(desc->data, lower_32_bits(segs[i].dma));
-		WRITE_ONCE(desc->status, 0);
+		if (segs[i].map_type == PFE_TX_MAP_TSO_HDR) {
+			/*
+			 * TSO segment header: the slot is reserved for ring entry
+			 * @idx, so it stays untouched until this descriptor is done.
+			 */
+			struct hif_tso_hdr *slot = hif->tso_hdr_v + idx;
+			dma_addr_t slot_dma = hif->tso_hdr_p +
+				(dma_addr_t)idx * sizeof(*slot);
+
+			memcpy(slot, &tso[tso_idx++], sizeof(*slot));
+			sw->dma = slot_dma;
+			sw->len = sizeof(*slot);
+			sw->map_type = PFE_TX_MAP_NONE;
+			WRITE_ONCE(desc->data, lower_32_bits(slot_dma));
+			WRITE_ONCE(desc->status, 0);
+			ctrl = BD_CTRL_DESC_EN | BD_BUF_LEN(sizeof(*slot));
+		} else {
+			sw->dma = segs[i].dma;
+			sw->len = segs[i].len;
+			sw->map_type = segs[i].map_type;
+			WRITE_ONCE(desc->data, lower_32_bits(segs[i].dma));
+			WRITE_ONCE(desc->status, 0);
+			ctrl = BD_CTRL_DESC_EN | BD_BUF_LEN(segs[i].len);
+		}
 
 		/*
-		 * Match the vendor HIF TX descriptor: host-originated frames
-		 * must not be parsed or prefetched on the last buffer.
+		 * Match the vendor HIF TX descriptor: host-originated frames must
+		 * not be parsed or prefetched on a last buffer. With TSO every
+		 * segment ends a frame, so LIFM comes from the segment plan.
 		 */
-		ctrl = BD_CTRL_DESC_EN | BD_BUF_LEN(segs[i].len);
-		if (is_last)
-			ctrl |= BD_CTRL_LIFM | BD_CTRL_PKT_INT_EN |
-				BD_CTRL_BRFETCH_DISABLE |
+		if (segs[i].flags & PFE_TX_SEG_LIFM)
+			ctrl |= BD_CTRL_LIFM | BD_CTRL_BRFETCH_DISABLE |
 				BD_CTRL_RTFETCH_DISABLE | BD_CTRL_PARSE_DISABLE;
+		/* One completion interrupt per packet, on its final descriptor. */
+		if (is_last)
+			ctrl |= BD_CTRL_PKT_INT_EN;
 
 		/*
 		 * Write descriptors 1..N-1 first and descriptor 0 last so the
@@ -514,21 +587,16 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 		if (i > 0) {
 			dma_wmb();
 			WRITE_ONCE(desc->ctrl, ctrl);
+		} else {
+			head_ctrl = ctrl;
 		}
 	}
 
 	{
 		struct hif_desc *first = hif->TxBase + start_idx;
-		u32 first_ctrl = BD_CTRL_DESC_EN | BD_BUF_LEN(segs[0].len);
-
-		if (nr_segs == 1)
-			first_ctrl |= BD_CTRL_LIFM | BD_CTRL_PKT_INT_EN |
-				      BD_CTRL_BRFETCH_DISABLE |
-				      BD_CTRL_RTFETCH_DISABLE |
-				      BD_CTRL_PARSE_DISABLE;
 
 		dma_wmb();
-		WRITE_ONCE(first->ctrl, first_ctrl);
+		WRITE_ONCE(first->ctrl, head_ctrl);
 	}
 
 	hif->Txtosend = (start_idx + nr_segs) & ring_mask;
@@ -762,17 +830,25 @@ static int pfe_hif_rx_poll(struct napi_struct *napi, int budget)
 		return reported;
 	}
 
-	if (!rx_stall && !tx_more &&
-	    work_done < budget && napi_complete_done(napi, work_done)) {
-		u32 unmask;
+	if (!rx_stall && !tx_more && work_done < budget) {
+		/*
+		 * napi_complete_done() returns false when the instance was already
+		 * rescheduled while we were polling (NAPI_STATE_MISSED). Falling
+		 * through to the full-budget return below in that case makes
+		 * net_rx_action() report 'Budget exhausted after napi rescheduled'
+		 * and skip the repoll, so always report the work actually done.
+		 */
+		if (napi_complete_done(napi, work_done)) {
+			u32 unmask;
 
-		spin_lock_irqsave(&hif->irq_lock, flags);
-		WRITE_ONCE(hif->rx_oom_stalled, false);
-		unmask = hif->int_en_cache | HIF_INT_EN | HIF_RXPKT_INT_EN;
-		if (hif->tx_irq_clients)
-			unmask |= HIF_TXPKT_INT_EN;
-		pfe_hif_set_int_enable_locked(hif, unmask);
-		spin_unlock_irqrestore(&hif->irq_lock, flags);
+			spin_lock_irqsave(&hif->irq_lock, flags);
+			WRITE_ONCE(hif->rx_oom_stalled, false);
+			unmask = hif->int_en_cache | HIF_INT_EN | HIF_RXPKT_INT_EN;
+			if (hif->tx_irq_clients)
+				unmask |= HIF_TXPKT_INT_EN;
+			pfe_hif_set_int_enable_locked(hif, unmask);
+			spin_unlock_irqrestore(&hif->irq_lock, flags);
+		}
 		return work_done;
 	}
 

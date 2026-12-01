@@ -35,12 +35,31 @@
 #define PFE_ETH_TX_FREE_MAX	64
 #endif
 
+/*
+ * Stop/wake watermarks for the shared HIF TX ring. PFE_TX_STOP_THRES must stay
+ * above PFE_TX_MAX_SG_DESCS so a single (possibly TSO) packet always fits into
+ * the free space the queue is stopped at.
+ */
 #ifndef PFE_TX_STOP_THRES
-#define PFE_TX_STOP_THRES	32
+#define PFE_TX_STOP_THRES	160
 #endif
 
 #ifndef PFE_TX_WAKE_THRES
-#define PFE_TX_WAKE_THRES	128
+#define PFE_TX_WAKE_THRES	384
+#endif
+
+/*
+ * Hardware TSO limits. The PFE firmware segments TCP once per hif_tso_hdr, so
+ * the driver keeps every TSO packet within a bounded descriptor footprint:
+ * at most PFE_TSO_MAX_SEGS segments (matching the vendor firmware) and
+ * PFE_TSO_MAX_SIZE bytes per skb.
+ */
+#ifndef PFE_TSO_MAX_SIZE
+#define PFE_TSO_MAX_SIZE	16384
+#endif
+
+#ifndef PFE_TSO_MAX_SEGS
+#define PFE_TSO_MAX_SEGS	32
 #endif
 
 #ifndef PFE_TX_MIN_HEADLEN
@@ -59,6 +78,10 @@ struct pfe_eth_sw_stats {
 	u64 tx_queue_wakes;
 	u64 tx_busy_retries;
 	u64 tx_timeouts;
+	u64 tx_tso_pkts;
+	u64 tx_tso_segs;
+	u64 tx_tso_sw_fallback;
+	u64 tx_tso_busy;
 };
 
 struct pfe_eth_priv_s {
@@ -89,6 +112,14 @@ struct pfe_eth_priv_s {
 	int oldlink;
 
 	struct pfe_eth_sw_stats sw_stats;
+
+	/*
+	 * TX descriptor plan and per-segment TSO headers for the current packet.
+	 * ndo_start_xmit runs under the per-queue TX lock, so one buffer per device
+	 * is enough and the xmit stack frame stays small.
+	 */
+	struct pfe_tx_sg_seg tx_segs[PFE_TX_MAX_SG_DESCS];
+	struct hif_tso_hdr tx_tso[PFE_TSO_MAX_SEGS];
 };
 
 int pfe_eth_init(struct pfe *pfe);

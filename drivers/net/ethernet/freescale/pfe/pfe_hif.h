@@ -32,11 +32,11 @@ enum {
  * definitions live in cbus/hif.h (pulled in via pfe_hw_lib.h); do not
  * redefine them here -- duplicate definitions only produce warnings and
  * risk drifting from the hardware header.
+ *
+ * hif_hdr.client_ctrl flags, struct hif_tso_hdr, the TX descriptor map kinds
+ * and struct pfe_tx_sg_seg live in pfe_hif_lib.h, which is the interface
+ * shared with the Ethernet layer.
  */
-
-/* hif_hdr.client_ctrl flags (vendor pfe_hif.h values). */
-#define HIF_CTRL_TX_CHECKSUM		(1 << 2)
-#define HIF_CTRL_RX_CHECKSUMMED		(1 << 2)
 
 #define HIF_RX_POLL_WEIGHT	64
 #define TX_FREE_MAX_COUNT	256
@@ -51,18 +51,6 @@ struct hif_desc {
 	u32 status;
 	u32 data;
 	u32 next;
-};
-
-enum pfe_tx_map_type {
-	PFE_TX_MAP_NONE = 0,
-	PFE_TX_MAP_SINGLE,
-	PFE_TX_MAP_PAGE,
-};
-
-struct pfe_tx_sg_seg {
-	dma_addr_t dma;
-	u16 len;
-	u8 map_type;
 };
 
 struct pfe_tx_sw_desc {
@@ -128,6 +116,14 @@ struct pfe_hif {
 	u32 TxAvail;
 	struct pfe_tx_sw_desc *tx_sw_desc;
 
+	/*
+	 * Per-descriptor TSO headers consumed by the PFE firmware. One slot per TX
+	 * ring entry: a slot is rewritten only when its ring index is reused, so
+	 * its contents stay valid for the whole DMA lifetime of that descriptor.
+	 */
+	struct hif_tso_hdr *tso_hdr_v;
+	dma_addr_t tso_hdr_p;
+
 	unsigned long client_active;
 	unsigned int client_tx_pending[HIF_CLIENTS_MAX];
 	u8 client_gen[HIF_CLIENTS_MAX];
@@ -144,6 +140,7 @@ struct pfe_hif {
 
 int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 		      const struct pfe_tx_sg_seg *segs, unsigned int nr_segs,
+		      const struct hif_tso_hdr *tso, unsigned int nr_tso,
 		      struct sk_buff *skb);
 void hif_tx_done_process(struct pfe_hif *hif, int count,
 			 struct pfe_tx_done_batch *batch);

@@ -28,6 +28,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/ip.h>
 #include <linux/mii.h>
 #include <linux/moduleparam.h>
 #include <linux/netdevice.h>
@@ -37,7 +38,9 @@
 #include <linux/phy.h>
 #include <linux/skbuff.h>
 #include <linux/string.h>
+#include <linux/tcp.h>
 #include <linux/unaligned.h>
+#include <net/gso.h>
 #include <net/page_pool/helpers.h>
 
 #include "pfe_eth.h"
@@ -786,6 +789,7 @@ static int pfe_eth_map_skb(struct device *dma_dev,
 		}
 		segs[count].len = chunk;
 		segs[count].map_type = PFE_TX_MAP_SINGLE;
+		segs[count].flags = 0;
 		count++;
 		ptr += chunk;
 		rem -= chunk;
@@ -814,21 +818,210 @@ static int pfe_eth_map_skb(struct device *dma_dev,
 			}
 			segs[count].len = chunk;
 			segs[count].map_type = PFE_TX_MAP_PAGE;
+			segs[count].flags = 0;
 			count++;
 			off += chunk;
 			flen -= chunk;
 		}
 	}
 
+	/* The last descriptor of a packet always terminates the frame. */
+	if (likely(count))
+		segs[count - 1].flags = PFE_TX_SEG_LIFM;
+
 	*nr_segs = count;
 	return 0;
 }
 
-static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *dev)
+/*
+ * Upper bound on the descriptors a TCP GSO skb needs: two per segment (one
+ * hif_tso_hdr plus one repeated Ethernet/IP/TCP header) and one payload piece
+ * per segment, plus at most one extra piece wherever a segment boundary falls
+ * inside a fragment.
+ */
+static unsigned int pfe_eth_tso_desc_bound(const struct sk_buff *skb)
+{
+	const struct skb_shared_info *sh = skb_shinfo(skb);
+	unsigned int sh_len = skb_transport_offset(skb) + tcp_hdrlen(skb);
+	unsigned int payload;
+	unsigned int segs;
+
+	if (unlikely(!sh->gso_size || skb->len <= sh_len))
+		return ~0U;
+
+	payload = skb->len - sh_len;
+	segs = DIV_ROUND_UP(payload, sh->gso_size);
+	if (segs > PFE_TSO_MAX_SEGS)
+		return ~0U;
+
+	return 3 * segs + sh->nr_frags;
+}
+
+/*
+ * Build the descriptor plan for a TCP GSO skb that the PFE firmware can
+ * segment itself: per segment a hif_tso_hdr descriptor, a repetition of the
+ * Ethernet/IP/TCP header mapped only once, and the payload cut at the segment
+ * boundary with LIFM on the descriptor that ends it.
+ */
+static int pfe_eth_build_tso(struct device *dma_dev, struct sk_buff *skb,
+			     struct pfe_eth_priv_s *priv,
+			     unsigned int *nr_segs, unsigned int *nr_tso,
+			     unsigned int *wire_segs)
+{
+	struct pfe_tx_sg_seg *segs = priv->tx_segs;
+	struct hif_tso_hdr *tso = priv->tx_tso;
+	struct skb_shared_info *sh = skb_shinfo(skb);
+	unsigned int sh_len = skb_transport_offset(skb) + tcp_hdrlen(skb);
+	unsigned int l3l4_len = sh_len - skb_network_offset(skb);
+	unsigned int payload = skb->len - sh_len;
+	unsigned int gso_size = sh->gso_size;
+	unsigned int gso_segs = DIV_ROUND_UP(payload, gso_size);
+	unsigned int lin_off = sh_len;
+	unsigned int lin_left = skb_headlen(skb) - sh_len;
+	unsigned int frag_idx = 0;
+	unsigned int frag_off = 0;
+	unsigned int frag_left = 0;
+	unsigned int count = 0;
+	unsigned int ntso = 0;
+	unsigned int seq = ntohl(tcp_hdr(skb)->seq);
+	unsigned int ip_id;
+	dma_addr_t hdr_dma;
+	u32 ctrl;
+	unsigned int s;
+	int rc = -EINVAL;
+
+	*nr_segs = 0;
+	*nr_tso = 0;
+	*wire_segs = 0;
+
+	if (unlikely(!payload || !gso_size || sh_len > skb_headlen(skb) ||
+		     gso_segs > PFE_TSO_MAX_SEGS || skb->len > PFE_TSO_MAX_SIZE))
+		return -EINVAL;
+	if (unlikely(sh->gso_segs && sh->gso_segs != gso_segs))
+		return -EINVAL;
+
+	if (skb->protocol == htons(ETH_P_IP)) {
+		ip_id = ntohs(ip_hdr(skb)->id);
+		ctrl = HIF_CTRL_TX_CHECKSUM | HIF_CTRL_TX_TSO;
+	} else if (skb->protocol == htons(ETH_P_IPV6)) {
+		ip_id = 0;
+		ctrl = HIF_CTRL_TX_CHECKSUM | HIF_CTRL_TX_TSO6;
+	} else {
+		return -EINVAL;
+	}
+
+	hdr_dma = dma_map_single(dma_dev, skb->data, sh_len, DMA_TO_DEVICE);
+	if (unlikely(dma_mapping_error(dma_dev, hdr_dma)))
+		return -ENOMEM;
+
+	for (s = 0; s < gso_segs; s++) {
+		unsigned int s_len = min_t(unsigned int, gso_size, payload);
+		unsigned int rem;
+
+		payload -= s_len;
+
+		if (unlikely(count + 2 > PFE_TX_MAX_SG_DESCS))
+			goto out;
+
+		/* Per-segment header consumed by the PFE segmentation firmware. */
+		segs[count].dma = 0;
+		segs[count].len = sizeof(struct hif_tso_hdr);
+		segs[count].map_type = PFE_TX_MAP_TSO_HDR;
+		segs[count].flags = 0;
+		count++;
+
+		tso[ntso].pkt_hdr.client_id = PFE_CL_GEM0;
+		tso[ntso].pkt_hdr.qNo = PFE_ETH_TXQ;
+		tso[ntso].pkt_hdr.client_ctrl = ctrl & 0xFFFF;
+		tso[ntso].pkt_hdr.client_ctrl1 = ctrl >> 16;
+		tso[ntso].ip_off = skb_network_offset(skb);
+		tso[ntso].ip_id = ip_id;
+		tso[ntso].ip_len = l3l4_len + s_len;
+		tso[ntso].tcp_off = skb_transport_offset(skb);
+		tso[ntso].tcp_seq = seq;
+		ntso++;
+
+		/* Ethernet/IP/TCP header: mapped once, referenced per segment. */
+		segs[count].dma = hdr_dma;
+		segs[count].len = sh_len;
+		segs[count].map_type = s ? PFE_TX_MAP_REUSE : PFE_TX_MAP_SINGLE;
+		segs[count].flags = 0;
+		count++;
+
+		rem = s_len;
+		while (rem) {
+			unsigned int chunk;
+			dma_addr_t dma;
+
+			if (unlikely(count >= PFE_TX_MAX_SG_DESCS))
+				goto out;
+
+			if (lin_left) {
+				chunk = min_t(unsigned int, rem, lin_left);
+				dma = dma_map_single(dma_dev, skb->data + lin_off,
+						     chunk, DMA_TO_DEVICE);
+				if (unlikely(dma_mapping_error(dma_dev, dma))) {
+					rc = -ENOMEM;
+					goto out;
+				}
+				segs[count].map_type = PFE_TX_MAP_SINGLE;
+				lin_off += chunk;
+				lin_left -= chunk;
+			} else {
+				const skb_frag_t *frag;
+
+				if (!frag_left) {
+					if (unlikely(frag_idx >= sh->nr_frags))
+						goto out;
+					frag_left = skb_frag_size(&sh->frags[frag_idx]);
+					frag_off = 0;
+					if (unlikely(!frag_left)) {
+						frag_idx++;
+						continue;
+					}
+				}
+				frag = &sh->frags[frag_idx];
+				chunk = min_t(unsigned int, rem, frag_left);
+				dma = skb_frag_dma_map(dma_dev, frag, frag_off,
+						       chunk, DMA_TO_DEVICE);
+				if (unlikely(dma_mapping_error(dma_dev, dma))) {
+					rc = -ENOMEM;
+					goto out;
+				}
+				segs[count].map_type = PFE_TX_MAP_PAGE;
+				frag_off += chunk;
+				frag_left -= chunk;
+				if (!frag_left)
+					frag_idx++;
+			}
+
+			segs[count].dma = dma;
+			segs[count].len = chunk;
+			rem -= chunk;
+			segs[count].flags = rem ? 0 : PFE_TX_SEG_LIFM;
+			count++;
+		}
+
+		seq += s_len;
+		ip_id++;
+	}
+
+	*nr_segs = count;
+	*nr_tso = ntso;
+	*wire_segs = gso_segs;
+	return 0;
+
+out:
+	*nr_segs = count;
+	*nr_tso = ntso;
+	return rc;
+}
+
+static netdev_tx_t pfe_eth_send_frame(struct sk_buff *skb, struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 	struct device *dma_dev = priv->pfe->hif.dev;
-	struct pfe_tx_sg_seg segs[PFE_TX_MAX_SG_DESCS];
+	struct pfe_tx_sg_seg *segs = priv->tx_segs;
 	unsigned int nr_segs = 0;
 	unsigned int pkt_len;
 	unsigned int avail;
@@ -896,7 +1089,7 @@ static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *d
 		goto drop_skb;
 	}
 
-	rc = hif_lib_xmit_pkt_sg(&priv->client, segs, nr_segs, skb, dev);
+	rc = hif_lib_xmit_pkt_sg(&priv->client, segs, nr_segs, NULL, 0, skb, dev);
 	if (unlikely(rc)) {
 		pfe_eth_unmap_segs(dma_dev, segs, nr_segs);
 		/* Never return NETDEV_TX_BUSY unless the queue is stopped. */
@@ -927,6 +1120,130 @@ drop_skb:
 	dev_kfree_skb_any(skb);
 	dev_core_stats_tx_dropped_inc(dev);
 	return NETDEV_TX_OK;
+}
+
+/*
+ * Submit a prepared TSO plan. The descriptor count is known up front, so ring
+ * space is checked before anything is handed to the HIF; on failure the plan is
+ * unmapped and the skb dropped, never partially enqueued.
+ */
+static netdev_tx_t pfe_eth_submit_tso(struct pfe_eth_priv_s *priv,
+				      struct sk_buff *skb,
+				      unsigned int nr_segs,
+				      unsigned int nr_tso,
+				      unsigned int wire_segs,
+				      struct net_device *dev)
+{
+	struct device *dma_dev = priv->pfe->hif.dev;
+	struct pfe_tx_sg_seg *segs = priv->tx_segs;
+	unsigned int avail;
+	int rc;
+
+	avail = hif_lib_tx_avail(&priv->client);
+	if (unlikely(avail < nr_segs))
+		avail = pfe_eth_poll_tx(priv, HIF_TX_DESC_NT,
+					max_t(unsigned int, PFE_TX_STOP_THRES,
+					      nr_segs), true, true);
+	if (unlikely(avail < nr_segs)) {
+		pfe_eth_unmap_segs(dma_dev, segs, nr_segs);
+		priv->sw_stats.tx_tso_busy++;
+		if (netif_queue_stopped(dev))
+			return NETDEV_TX_BUSY;
+		dev_kfree_skb_any(skb);
+		dev_core_stats_tx_dropped_inc(dev);
+		return NETDEV_TX_OK;
+	}
+
+	rc = hif_lib_xmit_pkt_sg(&priv->client, segs, nr_segs,
+				 priv->tx_tso, nr_tso, skb, dev);
+	if (unlikely(rc)) {
+		pfe_eth_unmap_segs(dma_dev, segs, nr_segs);
+		if (rc == -EBUSY && netif_queue_stopped(dev)) {
+			priv->sw_stats.tx_busy_retries++;
+			return NETDEV_TX_BUSY;
+		}
+		dev_kfree_skb_any(skb);
+		dev_core_stats_tx_dropped_inc(dev);
+		return NETDEV_TX_OK;
+	}
+
+	priv->sw_stats.tx_tso_pkts++;
+	priv->sw_stats.tx_tso_segs += wire_segs;
+	/* One skb became @wire_segs frames on the wire. */
+	dev_sw_netstats_tx_add(dev, wire_segs, skb->len);
+
+	if (unlikely(hif_lib_tx_avail(&priv->client) < PFE_TX_STOP_THRES * 2 ||
+		     netif_xmit_stopped(netdev_get_tx_queue(dev, 0))))
+		pfe_eth_poll_tx(priv, PFE_ETH_TX_FREE_MAX, PFE_TX_STOP_THRES,
+				false, true);
+	return NETDEV_TX_OK;
+}
+
+/*
+ * Segment a GSO skb in software and send the pieces as ordinary frames. Used
+ * for every packet the hardware TSO path cannot express, so enabling TSO never
+ * changes what goes on the wire for those.
+ */
+static netdev_tx_t pfe_eth_send_gso_sw(struct sk_buff *skb,
+				       struct net_device *dev)
+{
+	netdev_features_t features = dev->features & ~(NETIF_F_TSO | NETIF_F_TSO6);
+	struct sk_buff *segs;
+	struct sk_buff *next;
+
+	segs = skb_gso_segment(skb, features);
+	if (unlikely(IS_ERR(segs))) {
+		dev_kfree_skb_any(skb);
+		dev_core_stats_tx_dropped_inc(dev);
+		return NETDEV_TX_OK;
+	}
+	if (!segs)
+		return pfe_eth_send_frame(skb, dev);
+
+	dev_kfree_skb_any(skb);
+	while (segs) {
+		next = segs->next;
+		segs->next = NULL;
+		pfe_eth_send_frame(segs, dev);
+		segs = next;
+	}
+	return NETDEV_TX_OK;
+}
+
+/*
+ * GSO entry point: hardware TSO when the PFE firmware can segment the packet
+ * within the descriptor budget, otherwise software segmentation.
+ */
+static netdev_tx_t pfe_eth_send_gso(struct sk_buff *skb, struct net_device *dev)
+{
+	struct pfe_eth_priv_s *priv = netdev_priv(dev);
+	struct device *dma_dev = priv->pfe->hif.dev;
+	unsigned int nr_segs = 0;
+	unsigned int nr_tso = 0;
+	unsigned int wire_segs = 0;
+	int rc;
+
+	if (likely(skb_is_gso_tcp(skb) && !skb_has_frag_list(skb) &&
+		   pfe_eth_tso_desc_bound(skb) <= PFE_TX_MAX_SG_DESCS)) {
+		rc = pfe_eth_build_tso(dma_dev, skb, priv, &nr_segs, &nr_tso,
+				       &wire_segs);
+		if (likely(!rc))
+			return pfe_eth_submit_tso(priv, skb, nr_segs, nr_tso,
+						  wire_segs, dev);
+		pfe_eth_unmap_segs(dma_dev, priv->tx_segs, nr_segs);
+	}
+
+	priv->sw_stats.tx_tso_sw_fallback++;
+	return pfe_eth_send_gso_sw(skb, dev);
+}
+
+static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb,
+				       struct net_device *dev)
+{
+	if (unlikely(skb_is_gso(skb)))
+		return pfe_eth_send_gso(skb, dev);
+
+	return pfe_eth_send_frame(skb, dev);
 }
 
 static void pfe_eth_tx_timeout(struct net_device *dev, unsigned int txqueue)
@@ -1100,6 +1417,10 @@ static const char pfe_ethtool_stat_names[][ETH_GSTRING_LEN] = {
 	"tx_sg_pkts",
 	"tx_sg_frags",
 	"tx_sg_linearized",
+	"tx_tso_pkts",
+	"tx_tso_segs",
+	"tx_tso_sw_fallback",
+	"tx_tso_busy",
 	"tx_queue_stops",
 	"tx_queue_wakes",
 	"tx_busy_retries",
@@ -1140,6 +1461,10 @@ static void pfe_ethtool_get_stats(struct net_device *dev,
 	data[i++] = priv->sw_stats.tx_sg_pkts;
 	data[i++] = priv->sw_stats.tx_sg_frags;
 	data[i++] = priv->sw_stats.tx_sg_linearized;
+	data[i++] = priv->sw_stats.tx_tso_pkts;
+	data[i++] = priv->sw_stats.tx_tso_segs;
+	data[i++] = priv->sw_stats.tx_tso_sw_fallback;
+	data[i++] = priv->sw_stats.tx_tso_busy;
 	data[i++] = priv->sw_stats.tx_queue_stops;
 	data[i++] = priv->sw_stats.tx_queue_wakes;
 	data[i++] = priv->sw_stats.tx_busy_retries;
@@ -1273,9 +1598,9 @@ static int pfe_eth_probe_gem0(struct pfe *pfe, struct device_node *np)
 	dev->priv_flags |= IFF_UNICAST_FLT;
 
 	dev->hw_features = NETIF_F_RXCSUM | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
-			   NETIF_F_SG;
+			   NETIF_F_SG | NETIF_F_TSO | NETIF_F_TSO6;
 	dev->features |= dev->hw_features | NETIF_F_GRO;
-	dev->vlan_features = NETIF_F_SG;
+	dev->vlan_features = NETIF_F_SG | NETIF_F_TSO | NETIF_F_TSO6;
 
 	priv = netdev_priv(dev);
 	priv->pfe = pfe;
@@ -1302,6 +1627,13 @@ static int pfe_eth_probe_gem0(struct pfe *pfe, struct device_node *np)
 		eth_hw_addr_set(dev, pfe_boot_mac0);
 	else
 		eth_hw_addr_random(dev);
+
+	/*
+	 * Bound what the stack may hand us: the PFE firmware segments per
+	 * hif_tso_hdr, and the descriptor plan must fit PFE_TX_MAX_SG_DESCS.
+	 */
+	netif_set_tso_max_size(dev, PFE_TSO_MAX_SIZE);
+	netif_set_tso_max_segs(dev, PFE_TSO_MAX_SEGS);
 
 	pfe_gem0_netdev = dev;
 	rc = register_netdev(dev);
