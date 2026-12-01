@@ -291,19 +291,29 @@ static void pfe_eth_adjust_link(struct net_device *dev)
 	phy_print_status(phydev);
 }
 
-static int pfe_phy_init(struct net_device *dev)
+/*
+ * Connects the PHY described by phy-handle. A missing phy-handle is not an
+ * error worth warning about (it only means "link will stay down"), so it is
+ * reported through @no_handle instead of an errno that of_phy_connect() could
+ * also return -- otherwise a genuine connect failure would be logged as
+ * "no phy-handle".
+ */
+static int pfe_phy_init(struct net_device *dev, bool *no_handle)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 	struct device_node *phy_np;
 	struct phy_device *phydev;
 
+	*no_handle = false;
 	priv->oldlink = 0;
 	priv->oldspeed = SPEED_UNKNOWN;
 	priv->oldduplex = DUPLEX_UNKNOWN;
 
 	phy_np = of_parse_phandle(priv->of_node, "phy-handle", 0);
-	if (!phy_np)
-		return -ENOENT;
+	if (!phy_np) {
+		*no_handle = true;
+		return -ENODEV;
+	}
 
 	phydev = of_phy_connect(dev, phy_np, &pfe_eth_adjust_link,
 				0, priv->phy_mode);
@@ -611,6 +621,7 @@ static int pfe_eth_open(struct net_device *dev)
 	unsigned long flags;
 	MAC_ADDR addr;
 	int rc;
+	bool no_phy_handle;
 
 	if (!is_valid_ether_addr(dev->dev_addr)) {
 		netdev_err(dev, "invalid MAC address\n");
@@ -657,9 +668,9 @@ static int pfe_eth_open(struct net_device *dev)
 	pfe_eth_class_register_port(priv);
 	pfe_eth_start(priv);
 
-	rc = pfe_phy_init(dev);
-	if (rc == -ENOENT) {
-		netdev_info(dev, "no phy-handle in DT yet -- link will stay down\n");
+	rc = pfe_phy_init(dev, &no_phy_handle);
+	if (no_phy_handle) {
+		netdev_info(dev, "no phy-handle in DT -- link will stay down\n");
 		netif_carrier_off(dev);
 	} else if (rc) {
 		netdev_warn(dev, "failed to connect PHY (%d) -- link will stay down\n",

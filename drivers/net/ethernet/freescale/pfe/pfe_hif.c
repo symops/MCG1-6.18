@@ -82,17 +82,20 @@ static void hif_rx_refill_one(struct pfe_hif *hif, struct hif_desc *desc,
 	}
 
 	/*
-	 * Invalidate dirty CPU D-cache lines across the remainder of this
+	 * Flush dirty CPU D-cache lines across the remainder of this
 	 * 2048-byte fragment (PFE_BUF_SIZE - PFE_PKT_HEADROOM = 1920 bytes,
 	 * strictly cache-line aligned) before setting DESC_EN.
-	 * page_pool_dev_alloc_frag() skips CPU sync on initial page allocation
-	 * and only syncs on recycle when the last fragment of a 4 KiB page is
-	 * freed, leaving dirty lines from prior skb_shared_info or packet edits
-	 * eligible for writeback eviction over incoming DMA data on Cortex-A9.
+	 * page_pool_dev_alloc_frag() does not sync on allocation, so lines
+	 * dirtied by a previous occupant of this fragment (skb_shared_info,
+	 * packet edits) may still be pending writeback and would then be evicted
+	 * over incoming DMA data on Cortex-A9. The direction is DMA_TO_DEVICE on
+	 * purpose: arch_sync_dma_for_device() cleans for TO_DEVICE but only
+	 * invalidates for FROM_DEVICE (dmac_map_area), and invalidating would
+	 * discard those dirty lines instead of writing them back.
 	 */
 	dma_sync_single_for_device(hif->dev, dma,
 				   PFE_BUF_SIZE - PFE_PKT_HEADROOM,
-				   DMA_FROM_DEVICE);
+				   DMA_TO_DEVICE);
 
 	sw->page = page;
 	sw->page_offset = offset;
