@@ -154,4 +154,4 @@ void pfe_hif_release_tx_irq(struct pfe_hif *hif, unsigned int client_id);
 int pfe_hif_init(struct pfe *pfe);
 void pfe_hif_exit(struct pfe *pfe);
 
-#endif /* _PFE_HIF_H_ */[span_2](start_span)[span_2](end_span)
+#endif /* _PFE_HIF_H_ */
