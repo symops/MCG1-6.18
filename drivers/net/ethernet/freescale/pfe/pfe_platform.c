@@ -294,10 +294,8 @@ err_hif_lib:
 	return ret;
 }
 
-static void pfe_platform_remove(struct platform_device *pdev)
+static void pfe_platform_teardown(struct pfe *pfe)
 {
-	struct pfe *pfe = platform_get_drvdata(pdev);
-
 	pfe_eth_exit(pfe);
 	pfe_ctrl_exit(pfe);
 	pfe_firmware_exit(pfe);
@@ -309,6 +307,34 @@ static void pfe_platform_remove(struct platform_device *pdev)
 	reset_control_assert(pfe->rst_axi);
 }
 
+static void pfe_platform_remove(struct platform_device *pdev)
+{
+	pfe_platform_teardown(platform_get_drvdata(pdev));
+}
+
+/*
+ * The PFE microcode keeps running, and keeps its 12 MiB DDR region mapped,
+ * until its reset lines are asserted.  This board's reboot path is a single
+ * soft-reset bit (syscon-reboot on CLKCORE DEVICE_RST_CNTRL bit 0), which does
+ * not touch DDR or the PFE blocks -- so without this hook the bootloader
+ * inherits a live DMA engine writing into memory it is about to re-initialise.
+ * A cold boot hides the problem because power-on resets everything.
+ *
+ * Confirmed on hardware: rebooting with the driver still bound hangs the board,
+ * while unbinding it first -- which runs exactly this teardown -- reboots
+ * cleanly.  Hence .shutdown reuses the .remove sequence rather than doing a
+ * partial stop.
+ */
+static void pfe_platform_shutdown(struct platform_device *pdev)
+{
+	struct pfe *pfe = platform_get_drvdata(pdev);
+
+	if (!pfe)
+		return;
+
+	pfe_platform_teardown(pfe);
+}
+
 static const struct of_device_id pfe_platform_of_match[] = {
 	{ .compatible = "fsl,ls1024a-pfe" },
 	{ }
@@ -318,6 +344,7 @@ MODULE_DEVICE_TABLE(of, pfe_platform_of_match);
 static struct platform_driver pfe_platform_driver = {
 	.probe = pfe_platform_probe,
 	.remove = pfe_platform_remove,
+	.shutdown = pfe_platform_shutdown,
 	.driver = {
 		.name = "fsl-ls1024a-pfe",
 		.of_match_table = pfe_platform_of_match,
