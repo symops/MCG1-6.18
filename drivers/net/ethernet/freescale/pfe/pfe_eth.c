@@ -29,6 +29,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/mii.h>
 #include <linux/moduleparam.h>
 #include <linux/netdevice.h>
@@ -873,6 +874,7 @@ static int pfe_eth_build_tso(struct device *dma_dev, struct sk_buff *skb,
 	struct skb_shared_info *sh = skb_shinfo(skb);
 	unsigned int sh_len = skb_transport_offset(skb) + tcp_hdrlen(skb);
 	unsigned int l3l4_len = sh_len - skb_network_offset(skb);
+	unsigned int tso_len_base = l3l4_len;
 	unsigned int payload = skb->len - sh_len;
 	unsigned int gso_size = sh->gso_size;
 	unsigned int gso_segs = DIV_ROUND_UP(payload, gso_size);
@@ -906,6 +908,15 @@ static int pfe_eth_build_tso(struct device *dma_dev, struct sk_buff *skb,
 	} else if (skb->protocol == htons(ETH_P_IPV6)) {
 		ip_id = 0;
 		ctrl = HIF_CTRL_TX_CHECKSUM | HIF_CTRL_TX_TSO6;
+		/*
+		 * hif_tso_hdr.ip_len carries the L3 length and is correct as-is
+		 * for IPv4, where ip.tot_len counts the IPv4 header. The IPv6
+		 * analogue, ip6.payload_len, does not count the fixed 40-byte
+		 * header (it does count extension headers), so pass the length
+		 * from after that header. Requires the firmware to write the
+		 * field verbatim into payload_len.
+		 */
+		tso_len_base = l3l4_len - sizeof(struct ipv6hdr);
 	} else {
 		return -EINVAL;
 	}
@@ -930,13 +941,27 @@ static int pfe_eth_build_tso(struct device *dma_dev, struct sk_buff *skb,
 		segs[count].flags = 0;
 		count++;
 
+		/*
+		 * The last segment of the chain carries HIF_CTRL_TX_TSO_END, as
+		 * the vendor driver does (pfe_tso(): "segment == gso_segs - 1").
+		 * The firmware treats a segment without it as an intermediate one
+		 * of a longer chain, which changes how the TCP flags of that
+		 * segment are patched -- so omitting it is not a no-op.
+		 */
+		if (s == gso_segs - 1)
+			ctrl |= HIF_CTRL_TX_TSO_END;
+
 		tso[ntso].pkt_hdr.client_id = PFE_CL_GEM0;
 		tso[ntso].pkt_hdr.qNo = PFE_ETH_TXQ;
 		tso[ntso].pkt_hdr.client_ctrl = ctrl & 0xFFFF;
 		tso[ntso].pkt_hdr.client_ctrl1 = ctrl >> 16;
 		tso[ntso].ip_off = skb_network_offset(skb);
 		tso[ntso].ip_id = ip_id;
-		tso[ntso].ip_len = l3l4_len + s_len;
+		/*
+		 * IPv4: ip.tot_len, counted from the network header. IPv6:
+		 * ip6.payload_len, which excludes the fixed IPv6 header.
+		 */
+		tso[ntso].ip_len = tso_len_base + s_len;
 		tso[ntso].tcp_off = skb_transport_offset(skb);
 		tso[ntso].tcp_seq = seq;
 		ntso++;
