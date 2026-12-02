@@ -294,8 +294,10 @@ err_hif_lib:
 	return ret;
 }
 
-static void pfe_platform_teardown(struct pfe *pfe)
+static void pfe_platform_remove(struct platform_device *pdev)
 {
+	struct pfe *pfe = platform_get_drvdata(pdev);
+
 	pfe_eth_exit(pfe);
 	pfe_ctrl_exit(pfe);
 	pfe_firmware_exit(pfe);
@@ -306,35 +308,6 @@ static void pfe_platform_teardown(struct pfe *pfe)
 	reset_control_assert(pfe->rst_core);
 	reset_control_assert(pfe->rst_axi);
 }
-
-static void pfe_platform_remove(struct platform_device *pdev)
-{
-	pfe_platform_teardown(platform_get_drvdata(pdev));
-}
-
-/*
- * Reboot handling -- second attempt, after the first one made things worse.
- *
- * Attempt 1 ran the full remove sequence here, ending in
- * reset_control_assert() on rst_core and rst_axi.  On this SoC both of those
- * are level-triggered (see the non-self-deasserting ids in
- * drivers/reset/reset-ls1024a.c), while the reboot path is a self-deasserting
- * pulse (syscon-reboot, DEVICE_RST_CNTRL bit 0).  The pulse does not clear the
- * held reset lines, so the bootloader starts with part of the PFE/AXI fabric
- * parked in reset.  Symptom on hardware: the board does restart, but the
-/*
- * No .shutdown hook.  Third attempt, and the one that matches the stock image.
- *
- * Attempt 1 ran the full remove sequence (ending in level-held reset asserts),
- * attempt 2 only stopped the BMUs.  Both still left the board resetting without
- * bringing the kernel up -- and the last test showed it fails even on a reboot
- * from idle, so it was never about traffic or DMA in flight.
- *
- * The stock driver has no .shutdown at all and reboots fine on this board, so
- * doing nothing here is the only variant with a positive control behind it.
- * Whatever the PFE is left doing when the soft reset pulse arrives, the hardware
- * evidently copes with it -- while our attempts to be tidy did not.
- */
 
 static const struct of_device_id pfe_platform_of_match[] = {
 	{ .compatible = "fsl,ls1024a-pfe" },
