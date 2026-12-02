@@ -1,24 +1,82 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * HIF (Host Interface) DMA descriptor ring definitions -- ported from
- * the 3.2.26 vendor tree's pfe_ctrl/pfe_hif.h (kmodules/mspd-c2k/pfe/
- * in symops/MCG1-3.2.26).
+ * Host Interface (HIF) DMA engine definitions for LS1024A PFE (Linux 6.18).
+ *
+ * Manages the shared host-to-PFE TX/RX descriptor rings, single centralized
+ * NAPI poll instance, page_pool RX buffer recycling, and TX completion
+ * batching for GEM0.
  */
 #ifndef _PFE_HIF_H_
 #define _PFE_HIF_H_
 
+#include <linux/bitops.h>
 #include <linux/netdevice.h>
+#include <linux/spinlock.h>
+#include <linux/types.h>
+#include <linux/workqueue.h>
+#include <net/page_pool/helpers.h>
 
-#include "pfe_hw_lib.h" /* struct hif_hdr */
+#include "pfe_hw_lib.h"
+#include "pfe_hif_lib.h"
 
-struct pfe;
-struct hif_shm;
-struct rx_queue_desc;
-struct tx_queue_desc;
+#define HIF_RX_DESC_NT		256
+#define HIF_TX_DESC_NT		2048
 
-#define HIF_CLIENT_QUEUES_MAX	16
+enum {
+	PFE_CL_GEM0 = 0,
+	HIF_CL_MAX
+};
+
+/*
+ * HIF_TX_CTRL / HIF_RX_CTRL, HIF_INT_ENABLE and buffer-descriptor bit
+ * definitions live in cbus/hif.h (pulled in via pfe_hw_lib.h); do not
+ * redefine them here -- duplicate definitions only produce warnings and
+ * risk drifting from the hardware header.
+ *
+ * hif_hdr.client_ctrl flags, struct hif_tso_hdr, the TX descriptor map kinds
+ * and struct pfe_tx_sg_seg live in pfe_hif_lib.h, which is the interface
+ * shared with the Ethernet layer.
+ */
+
 #define HIF_RX_POLL_WEIGHT	64
+#define TX_FREE_MAX_COUNT	256
+#define HIF_TX_STOP_THRES	16
 
+/*
+ * Hardware Buffer Descriptor (16 bytes, naturally aligned in coherent DMA).
+ * Shared between ARM Cortex-A9 host and the PFE HIF DMA engine.
+ */
+struct hif_desc {
+	u32 ctrl;
+	u32 status;
+	u32 data;
+	u32 next;
+};
+
+struct pfe_tx_sw_desc {
+	struct sk_buff *skb;
+	dma_addr_t dma;
+	u16 len;
+	u16 pkt_bytes;
+	u8 map_type;
+	u8 client_id;
+	u8 client_gen;
+};
+
+struct pfe_rx_sw_desc {
+	struct page *page;
+	u16 page_offset;
+};
+
+struct pfe_tx_done_batch {
+	unsigned int pkts;
+	unsigned int bytes;
+	u8 gen;
+	bool active;
+	unsigned int total_reclaimed;
+};
+
+/* ethtool counters: keep the order in sync with pfe_ethtool_stat_names[]. */
 enum {
 	NAPI_SCHED_COUNT = 0,
 	NAPI_POLL_COUNT,
@@ -29,174 +87,68 @@ enum {
 	NAPI_MAX_COUNT
 };
 
-#define PAGE_RATIO	1
-
-/*
- * XXX HIF_TX_DESC_NT value should always be greater than 4, otherwise
- * HIF_TX_POLL_MARK becomes zero (vendor comment, kept for reference --
- * HIF_TX_POLL_MARK itself isn't used by this port).
- */
-#define HIF_RX_DESC_NT		256
-#define HIF_TX_DESC_NT		1024
-
-#define HIF_FIRST_BUFFER	(1 << 0)
-#define HIF_LAST_BUFFER		(1 << 1)
-#define HIF_DONT_DMA_MAP	(1 << 2)
-#define HIF_DATA_VALID		(1 << 3)
-
-enum {
-	PFE_CL_GEM0 = 0,
-	PFE_CL_GEM1,
-	PFE_CL_GEM2,
-	PFE_CL_VWD,
-	PFE_CL_EVENT,
-	PFE_CL_RTP_CUT,
-	PFE_CL_PCAP0,
-	PFE_CL_PCAP1,
-	PFE_CL_PCAP3,
-	HIF_CLIENTS_MAX
-};
-
-/* Client queue info, as tracked by the HIF driver itself (not the client
- * library) -- populated from the client-supplied struct hif_client_shm
- * on registration.
- */
-struct hif_rx_queue {
-	struct rx_queue_desc *base;
-	u32 size;
-	u32 write_idx;
-};
-
-struct hif_tx_queue {
-	struct tx_queue_desc *base;
-	u32 size;
-	u32 ack_idx;
-};
-
-struct hif_client {
-	int rx_qn;
-	struct hif_rx_queue rx_q[HIF_CLIENT_QUEUES_MAX];
-	int tx_qn;
-	struct hif_tx_queue tx_q[HIF_CLIENT_QUEUES_MAX];
-};
-
-/* HIF hardware buffer descriptor -- read/written by the PFE's own DMA
- * engine, must match its expected layout exactly.
- */
-struct hif_desc {
-	volatile u32 ctrl;
-	volatile u32 status;
-	volatile u32 data;
-	volatile u32 next;
-};
-
-struct __hif_desc {
-	u32 ctrl;
-	u32 status;
-	u32 data;
-};
-
-struct hif_desc_sw {
-	dma_addr_t data;
-	u16 len;
-	u8 client_id;
-	u8 q_no;
-};
-
-struct hif_lro_hdr {
-	u16 data_offset;
-	u16 mss;
-};
-
-struct hif_tso_hdr {
-	struct hif_hdr pkt_hdr;
-	u16 ip_off;
-	u16 ip_id;
-	u16 ip_len;
-	u16 tcp_off;
-	u32 tcp_seq;
-} __packed;
-
-/* HIF_CTRL_TX... defines */
-#define HIF_CTRL_TX_IPSEC_OUT	(1 << 7)
-#define HIF_CTRL_TX_OWN_MAC	(1 << 6)
-#define HIF_CTRL_TX_TSO_END	(1 << 5)
-#define HIF_CTRL_TX_TSO6	(1 << 4)
-#define HIF_CTRL_TX_TSO		(1 << 3)
-#define HIF_CTRL_TX_CHECKSUM	(1 << 2)
-
-/* HIF_CTRL_RX... defines */
-#define HIF_CTRL_RX_IPSEC_IN	(1 << 4)
-#define HIF_CTRL_RX_WIFI_EXPT	(1 << 3)
-#define HIF_CTRL_RX_CHECKSUMMED	(1 << 2)
-#define HIF_CTRL_RX_CONTINUED	(1 << 1)
-#define HIF_CTRL_VAPID_OFST	8
-
 struct pfe_hif {
-	/* Registered clients (Stage P7-P9 populates hif_client_register) */
-	struct hif_client client[HIF_CLIENTS_MAX];
-	struct hif_shm *shm;
-	int irq;
+	/*
+	 * Lock hierarchy (outer -> inner):
+	 *   priv->tx_clean_lock -> hif->tx_lock -> hif->irq_lock
+	 * Never acquire an outer lock while holding an inner lock.
+	 */
+	spinlock_t tx_lock;
+	spinlock_t irq_lock;
+	u32 int_en_cache;
 
 	void *descr_baseaddr_v;
 	unsigned long descr_baseaddr_p;
 
 	struct hif_desc *RxBase;
 	u32 RxRingSize;
-	u32 RxtocleanIndex;
-	void *rx_buf_addr[HIF_RX_DESC_NT];
-	unsigned int qno;
-	unsigned int client_id;
-	unsigned int client_ctrl;
-	unsigned int started;
+	u32 Rxtoclean;
+	struct pfe_rx_sw_desc *rx_sw_desc;
+	struct page_pool *rx_pool;
+	bool rx_drop_multi_bd;
+	bool rx_oom_stalled;
+	struct delayed_work rx_oom_work;
 
 	struct hif_desc *TxBase;
 	u32 TxRingSize;
 	u32 Txtosend;
 	u32 Txtoclean;
 	u32 TxAvail;
-	struct hif_desc_sw tx_sw_queue[HIF_TX_DESC_NT];
+	struct pfe_tx_sw_desc *tx_sw_desc;
+
+	/*
+	 * Per-descriptor TSO headers consumed by the PFE firmware. One slot per TX
+	 * ring entry: a slot is rewritten only when its ring index is reused, so
+	 * its contents stay valid for the whole DMA lifetime of that descriptor.
+	 */
 	struct hif_tso_hdr *tso_hdr_v;
 	dma_addr_t tso_hdr_p;
 
-	spinlock_t tx_lock;
-	spinlock_t lock;
-	struct net_device *dummy_dev;
-	struct napi_struct napi;
-	struct device *dev;
+	unsigned long client_active;
+	unsigned int client_tx_pending[HIF_CLIENTS_MAX];
+	u8 client_gen[HIF_CLIENTS_MAX];
+	unsigned long tx_irq_clients;
+	u32 tx_irq_count;
 
 	unsigned int napi_counters[NAPI_MAX_COUNT];
+
+	int irq;
+	struct device *dev;
+	struct net_device *dummy_dev;
+	struct napi_struct napi;
 };
 
-void __hif_xmit_pkt(struct pfe_hif *hif, unsigned int client_id, unsigned int q_no,
-		     void *data, u32 len, unsigned int flags);
-int hif_xmit_pkt(struct pfe_hif *hif, unsigned int client_id, unsigned int q_no,
-		  void *data, unsigned int len);
-void __hif_tx_done_process(struct pfe_hif *hif, int count);
-void hif_process_client_req(struct pfe_hif *hif, int req, int data1, int data2);
+int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
+		      const struct pfe_tx_sg_seg *segs, unsigned int nr_segs,
+		      const struct hif_tso_hdr *tso, unsigned int nr_tso,
+		      struct sk_buff *skb);
+void hif_tx_done_process(struct pfe_hif *hif, int count,
+			 struct pfe_tx_done_batch *batch);
+void pfe_tx_dispatch_batch(struct pfe_hif *hif,
+			   const struct pfe_tx_done_batch *batch);
+void pfe_hif_request_tx_irq(struct pfe_hif *hif, unsigned int client_id);
+void pfe_hif_release_tx_irq(struct pfe_hif *hif, unsigned int client_id);
 int pfe_hif_init(struct pfe *pfe);
 void pfe_hif_exit(struct pfe *pfe);
-
-static inline void hif_tx_done_process(struct pfe_hif *hif, int count)
-{
-	spin_lock_bh(&hif->tx_lock);
-	__hif_tx_done_process(hif, count);
-	spin_unlock_bh(&hif->tx_lock);
-}
-
-static inline void hif_tx_lock(struct pfe_hif *hif)
-{
-	spin_lock_bh(&hif->tx_lock);
-}
-
-static inline void hif_tx_unlock(struct pfe_hif *hif)
-{
-	spin_unlock_bh(&hif->tx_lock);
-}
-
-static inline int __hif_tx_avail(struct pfe_hif *hif)
-{
-	return hif->TxAvail;
-}
 
 #endif /* _PFE_HIF_H_ */

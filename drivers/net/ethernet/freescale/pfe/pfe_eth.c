@@ -1,90 +1,59 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * PFE Stage P7-P8: net_device/MDIO/PHY bring-up (P7) and a working
- * traffic path (P8) for GEM0. Ported from the 3.2.26 vendor tree's
- * pfe_ctrl/pfe_eth.c (kmodules/mspd-c2k/pfe/ in symops/MCG1-3.2.26,
- * 2846 lines) -- almost none of that file's size is ported here; see
- * pfe_eth.h's banner for what was structurally dropped.
+ * PFE net_device / MDIO / PHY and zero-copy RX / SG TX driver for GEM0
+ * on NXP/Mindspeed LS1024A (Linux 6.18).
  *
- * Stage P7 confirmed on real hardware: PHY address 0 (Broadcom
- * BCM54612E), MDIO bus and PHY connect both working (see
- * Documentation/arm/ls1024a-wdmycloud.rst). Getting there needed one
- * fix not obvious from the vendor source: each GEM has its own
- * "extphy" reference clock (LS1024A_CLK_EXTPHY0/1/2), separate from
- * the pfe node's shared "gemtx", that this port never requested --
- * without it, the kernel's own "disabling unused clocks" late-boot
- * step gates it off a couple seconds in, and every MDIO transaction
- * after that silently returns stale data instead of erroring (see
- * pfe_eth_probe_gem()).
- *
- * Stage P8 adds the actual Tx/Rx path:
- *
- *  - pfe_eth_send_packet() (.ndo_start_xmit) submits via
- *    hif_lib_xmit_pkt() (Stage P8, pfe_hif_lib.c) -- one full,
- *    non-fragmented packet per call, no QoS classification (everything
- *    goes on a single fixed queue, PFE_ETH_TXQ). No stop/wake-queue flow
- *    control either: the 1024-deep ring (EMAC_TXQ_DEPTH) is comfortably
- *    more than this baseline's DHCP+ping target needs, so a full ring
- *    just drops the packet instead.
- *  - TSO/TSO6 is software GSO only (pfe_eth_send_packet() re-segments
- *    with skb_gso_segment() before calling pfe_eth_send_one() per
- *    resulting packet) -- the firmware's own hardware TSO submission
- *    path (struct hif_tso_hdr) exists but its exact wire semantics
- *    aren't confirmed, so it's not wired up yet.
- *  - pfe_eth_rx_drain() consumes what hif_lib_client_register() (Stage
- *    P7) made this GEM reachable for, called directly from
- *    pfe_eth_event_handler() -- itself called synchronously from
- *    hif_lib_indicate_client() (Stage P5), which already runs inside
- *    the shared HIF-level NAPI poll (pfe_hif.c's struct pfe_hif.napi).
- *    No second NAPI layer needed: unlike the vendor's one-NAPI-triple-
- *    per-GEM design, this port centralized Rx polling at the HIF level
- *    back in Stage P5 (a single physical Rx DMA ring shared by every
- *    client, demultiplexed by client id), and the drain runs to
- *    completion inline, in the same softirq context the outer HIF poll
- *    is already in -- there's nothing to schedule.
- *  - No multi-descriptor (jumbo/LRO) Rx reassembly: PFE_PKT_SIZE (1544)
- *    covers any standard MTU + headers in one HIF descriptor, so this
- *    should never actually come up; pfe_eth_rx_drain() drops
- *    defensively rather than mishandle it if it ever does.
+ * Architecture notes:
+ *  - GEM0 uses the shared HIF DMA TX/RX ring and centralized NAPI poll
+ *    (struct pfe_hif.napi) demultiplexing frames by hif_hdr.client_id.
+ *  - RX uses page_pool fragments wrapped into sk_buffs via build_skb() +
+ *    skb_mark_for_recycle() for zero-copy page recycling across NAPI polls,
+ *    working alongside toe_mode=1 (CLASS_TOE in CLASS_ROUTE_MULTI) configured
+ *    in pfe_hw_init() and HIF_CTRL_RX_CHECKSUMMED.
+ *  - TX maps linear headroom (with prepended 6-byte struct hif_hdr) plus
+ *    paged skb frags directly into scatter-gather HIF descriptors, using BQL
+ *    and HIF_TXPKT_INT on-demand unmasking when the ring runs low.
+ *  - EGPI1 and HGPI are initialized via gpi_init() in pfe_hw_init();
+ *    pfe_eth_start()/pfe_eth_stop() toggle EGPI1 and EMAC1 enable/disable.
  */
 
 #include <linux/bitops.h>
 #include <linux/brcmphy.h>
 #include <linux/clk.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/ethtool.h>
 #include <linux/etherdevice.h>
+#include <linux/if_vlan.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/mii.h>
+#include <linux/moduleparam.h>
 #include <linux/netdevice.h>
 #include <linux/of.h>
 #include <linux/of_mdio.h>
 #include <linux/of_net.h>
 #include <linux/phy.h>
+#include <linux/skbuff.h>
 #include <linux/string.h>
+#include <linux/tcp.h>
 #include <linux/unaligned.h>
-
 #include <net/gso.h>
+#include <net/page_pool/helpers.h>
 
 #include "pfe_eth.h"
 #include "pfe_hw_lib.h"
 #include "pfe_mod.h"
 
-/* TMU queue numbers this GEM's traffic is scheduled on: TMU queues 0-5
- * are reserved for other PFE-internal traffic classes in the vendor
- * design; each GEM gets a low/high priority queue pair starting at 6.
- */
-#define HIF_GEMAC_TMUQ_BASE	6
+#define HIF_GEMAC_TMUQ_BASE			6
+#define PFE_PHY_SHD_RGMII_MODE_VENDOR_VAL	0x08c
 
-/*
- * This SoC has exactly one PFE, and the MDIO management registers are
- * physically wired through GEM0/EMAC1's own register block regardless
- * of which GEM's PHY is being addressed (matches the vendor board file,
- * which only ever defines MDIO bus 0). Kept as file-static state for
- * the same reason g_pfe is (see pfe_mod.h) -- there's only ever one of
- * these on real hardware, and threading a pointer to it through every
- * per-GEM probe call for no benefit isn't worth it.
- */
+/* PHY ID mask used for OUI/model comparison (linux/phy.h dropped it). */
+#define PFE_PHY_ID_MASK		0xfffffff0U
+
 struct pfe_mdio_priv {
 	void __iomem *EMAC_baseaddr;
 	int mdc_div;
@@ -92,26 +61,64 @@ struct pfe_mdio_priv {
 
 static struct pfe_mdio_priv pfe_mdio_priv;
 static struct mii_bus *pfe_mii_bus;
-static struct net_device *pfe_gem_netdevs[3];
+static struct net_device *pfe_gem0_netdev;
+
+/*
+ * Restore Broadcom BCM54612E shadow registers (LED1/LED3 link-speed mapping,
+ * RGMII RX/TX clock skew, and interrupt mask) after phylib soft-reset.
+ */
+static void pfe_phy_restore_led_mode(struct phy_device *phydev)
+{
+	u16 leds1 = BCM54XX_SHD_LEDS1_LED1(BCM_LED_SRC_LINKSPD1) |
+		    BCM54XX_SHD_LEDS1_LED3(BCM_LED_SRC_LINKSPD2);
+	int rc;
+
+	if (!phydev || (phydev->phy_id & PFE_PHY_ID_MASK) != PHY_ID_BCM54612E)
+		return;
+
+	rc = phy_write(phydev, MII_BCM54XX_SHD,
+		       MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_LEDS1) |
+		       MII_BCM54XX_SHD_DATA(leds1));
+	if (rc < 0)
+		phydev_warn(phydev, "failed to write PHY LEDS1 shadow: %d\n", rc);
+	rc = phy_modify(phydev, MII_BCM54XX_ECR, MII_BCM54XX_ECR_IM, 0);
+	if (rc < 0)
+		phydev_warn(phydev, "failed to update PHY ECR: %d\n", rc);
+	rc = phy_write(phydev, MII_BCM54XX_SHD,
+		       MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_RGMII_MODE) |
+		       MII_BCM54XX_SHD_DATA(PFE_PHY_SHD_RGMII_MODE_VENDOR_VAL));
+	if (rc < 0)
+		phydev_warn(phydev, "failed to write PHY RGMII mode shadow: %d\n", rc);
+}
+
+static int pfe_phy_bcm54612e_fixup(struct phy_device *phydev)
+{
+	if (!pfe_mii_bus || phydev->mdio.bus != pfe_mii_bus)
+		return 0;
+
+	phydev->dev_flags |= PHY_BRCM_RX_REFCLK_UNUSED;
+	return 0;
+}
 
 static int pfe_mdio_wait_idle(void __iomem *emac_base)
 {
-	int timeout = EMAC_MDIO_TIMEOUT;
+	u32 val;
 
-	while (!(readl(emac_base + EMAC_NETWORK_STATUS) & EMAC_PHY_IDLE)) {
-		if (--timeout <= 0)
-			return -ETIMEDOUT;
-		udelay(10);
-	}
-
-	return 0;
+	return readl_poll_timeout(emac_base + EMAC_NETWORK_STATUS,
+				  val, val & EMAC_PHY_IDLE,
+				  10, EMAC_MDIO_TIMEOUT * 10);
 }
 
 static int pfe_eth_mdio_read(struct mii_bus *bus, int mii_id, int regnum)
 {
 	struct pfe_mdio_priv *mpriv = bus->priv;
-	u32 write_data = 0x60020000 | (mii_id << 23) | (regnum << 18);
+	u32 write_data;
 
+	if (pfe_mdio_wait_idle(mpriv->EMAC_baseaddr))
+		return -ETIMEDOUT;
+
+	/* Clause 22 read frame: ST=01, OP=10, PHYAD, REGAD, TA=10 */
+	write_data = 0x60020000 | ((mii_id & 0x1F) << 23) | ((regnum & 0x1F) << 18);
 	writel(write_data, mpriv->EMAC_baseaddr + EMAC_PHY_MANAGEMENT);
 
 	if (pfe_mdio_wait_idle(mpriv->EMAC_baseaddr))
@@ -123,77 +130,75 @@ static int pfe_eth_mdio_read(struct mii_bus *bus, int mii_id, int regnum)
 static int pfe_eth_mdio_write(struct mii_bus *bus, int mii_id, int regnum, u16 value)
 {
 	struct pfe_mdio_priv *mpriv = bus->priv;
-	u32 write_data = 0x50020000 | (mii_id << 23) | (regnum << 18) | value;
+	u32 write_data;
 
+	if (pfe_mdio_wait_idle(mpriv->EMAC_baseaddr))
+		return -ETIMEDOUT;
+
+	/* Clause 22 write frame: ST=01, OP=01, PHYAD, REGAD, TA=10, DATA */
+	write_data = 0x50020000 | ((mii_id & 0x1F) << 23) | ((regnum & 0x1F) << 18) | value;
 	writel(write_data, mpriv->EMAC_baseaddr + EMAC_PHY_MANAGEMENT);
 
 	return pfe_mdio_wait_idle(mpriv->EMAC_baseaddr);
 }
 
-static int pfe_eth_mdio_reset(struct mii_bus *bus)
+/*
+ * Register the MDIO bus wired through EMAC1 (GEM0).
+ * Requires an explicit 'mdio' child node in Device Tree.
+ */
+static int pfe_eth_mdio_init(struct pfe *pfe, struct device_node *pfe_np)
 {
-	struct pfe_mdio_priv *mpriv = bus->priv;
-
-	gemac_set_mdc_div(mpriv->EMAC_baseaddr, mpriv->mdc_div);
-
-	writel(readl(mpriv->EMAC_baseaddr + EMAC_NETWORK_CONTROL) | EMAC_MDIO_EN,
-	       mpriv->EMAC_baseaddr + EMAC_NETWORK_CONTROL);
-
-	return pfe_mdio_wait_idle(mpriv->EMAC_baseaddr);
-}
-
-static int pfe_eth_mdio_init(struct pfe *pfe, struct device_node *np)
-{
+	struct device_node *mdio_np;
 	struct mii_bus *bus;
-	int rc, addr;
+	u32 net_ctrl;
+	int rc;
+
+	mdio_np = of_get_child_by_name(pfe_np, "mdio");
+	if (!mdio_np) {
+		dev_err(pfe->dev, "missing required 'mdio' child node under %pOF\n", pfe_np);
+		return -ENODEV;
+	}
+	if (!of_device_is_available(mdio_np)) {
+		of_node_put(mdio_np);
+		return -ENODEV;
+	}
 
 	pfe_mdio_priv.EMAC_baseaddr = EMAC1_BASE_ADDR;
-	/*
-	 * 96 is the only real data point found for this divisor: the GPL
-	 * source drop's arch/arm/mach-comcerto/board-c2kevm.c has this
-	 * exact value hand-edited into comcerto_mdio_pdata[0], alongside a
-	 * comment identifying a Broadcom PHY on this bus (see the P7
-	 * research writeup in the commit log) -- unconfirmed for this
-	 * specific board like the PHY address itself, but a real divisor
-	 * setting a wide margin under any PHY's max MDC frequency either
-	 * way, so it's a safe default regardless.
-	 */
 	pfe_mdio_priv.mdc_div = 96;
+	gemac_set_mdc_div(pfe_mdio_priv.EMAC_baseaddr, pfe_mdio_priv.mdc_div);
+	net_ctrl = readl(pfe_mdio_priv.EMAC_baseaddr + EMAC_NETWORK_CONTROL);
+	writel(net_ctrl | EMAC_MDIO_EN,
+	       pfe_mdio_priv.EMAC_baseaddr + EMAC_NETWORK_CONTROL);
 
 	bus = mdiobus_alloc();
-	if (!bus)
+	if (!bus) {
+		of_node_put(mdio_np);
 		return -ENOMEM;
+	}
 
-	bus->name = "ls1024a-pfe-mdio";
+	bus->name = "pfe_mdio";
+	snprintf(bus->id, MII_BUS_ID_SIZE, "ls1024a-pfe-mdio");
 	bus->read = pfe_eth_mdio_read;
 	bus->write = pfe_eth_mdio_write;
-	bus->reset = pfe_eth_mdio_reset;
 	bus->priv = &pfe_mdio_priv;
-	bus->phy_mask = 0; /* scan every address -- see banner comment */
+	bus->phy_mask = 0;
 	bus->parent = pfe->dev;
-	snprintf(bus->id, MII_BUS_ID_SIZE, "ls1024a-pfe-mdio");
 
-	rc = of_mdiobus_register(bus, np);
+	pfe_mii_bus = bus;
+	rc = phy_register_fixup_for_uid(PHY_ID_BCM54612E, PFE_PHY_ID_MASK,
+					pfe_phy_bcm54612e_fixup);
+	if (rc)
+		dev_warn(pfe->dev, "failed to register BCM54612E PHY fixup: %d\n", rc);
+
+	rc = of_mdiobus_register(bus, mdio_np);
+	of_node_put(mdio_np);
 	if (rc) {
 		dev_err(pfe->dev, "of_mdiobus_register() failed: %d\n", rc);
+		phy_unregister_fixup_for_uid(PHY_ID_BCM54612E, PFE_PHY_ID_MASK);
+		pfe_mii_bus = NULL;
 		mdiobus_free(bus);
 		return rc;
 	}
-
-	for (addr = 0; addr < PHY_MAX_ADDR; addr++) {
-		int id1 = mdiobus_read(bus, addr, MII_PHYSID1);
-		int id2 = mdiobus_read(bus, addr, MII_PHYSID2);
-
-		if (id1 < 0 || id2 < 0)
-			continue;
-		if ((id1 == 0xffff && id2 == 0xffff) || (id1 == 0 && id2 == 0))
-			continue;
-
-		dev_info(pfe->dev, "mdio: PHY responding at address %d (id %04x:%04x)\n",
-			 addr, id1, id2);
-	}
-
-	pfe_mii_bus = bus;
 
 	return 0;
 }
@@ -204,272 +209,125 @@ static void pfe_eth_mdio_exit(void)
 		return;
 
 	mdiobus_unregister(pfe_mii_bus);
+	phy_unregister_fixup_for_uid(PHY_ID_BCM54612E, PFE_PHY_ID_MASK);
 	mdiobus_free(pfe_mii_bus);
 	pfe_mii_bus = NULL;
 }
 
-static void pfe_gemac_init(struct pfe_eth_priv_s *priv)
-{
-	GEMAC_CFG cfg;
-
-	switch (priv->phy_mode) {
-	case PHY_INTERFACE_MODE_RGMII:
-	case PHY_INTERFACE_MODE_RGMII_ID:
-	case PHY_INTERFACE_MODE_RGMII_RXID:
-	case PHY_INTERFACE_MODE_RGMII_TXID:
-		cfg.mode = RGMII;
-		break;
-	case PHY_INTERFACE_MODE_GMII:
-		cfg.mode = GMII;
-		break;
-	case PHY_INTERFACE_MODE_RMII:
-		cfg.mode = RMII;
-		break;
-	case PHY_INTERFACE_MODE_SGMII:
-		cfg.mode = SGMII;
-		break;
-	case PHY_INTERFACE_MODE_MII:
-	default:
-		cfg.mode = MII;
-		break;
-	}
-
-	/* Software defaults until adjust_link() corrects them post-autoneg. */
-	cfg.speed = SPEED_1000M;
-	cfg.duplex = DUPLEX_FULL;
-
-	gemac_set_config(priv->EMAC_baseaddr, &cfg);
-	gemac_allow_broadcast(priv->EMAC_baseaddr);
-	gemac_disable_unicast(priv->EMAC_baseaddr);
-	gemac_disable_multicast(priv->EMAC_baseaddr);
-	gemac_disable_fcs_rx(priv->EMAC_baseaddr);
-	gemac_enable_1536_rx(priv->EMAC_baseaddr);
-	gemac_set_bus_width(priv->EMAC_baseaddr, 64);
-	/* GEM verifies IPv4/TCP/UDP checksums; the class PE reports the
-	 * result as HIF_CTRL_RX_CHECKSUMMED in the per-packet client_ctrl
-	 * (see pfe_eth_rx_drain()).
-	 */
-	if (priv->dev->features & NETIF_F_RXCSUM)
-		gemac_enable_rx_checksum_offload(priv->EMAC_baseaddr);
-	else
-		gemac_disable_rx_checksum_offload(priv->EMAC_baseaddr);
-}
-
+/*
+ * Synchronize EMAC speed, duplex, and RGMII TX clock rate with phylib state.
+ * Note: clk_set_rate() may sleep, so clock reconfiguration is performed outside
+ * the priv->lock spinlock before enabling GEMAC.
+ */
 static void pfe_eth_adjust_link(struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 	struct phy_device *phydev = priv->phydev;
 	unsigned long flags;
-	int new_state = 0;
+	bool status_change = false;
+	bool need_enable = false;
+	int speed = SPEED_UNKNOWN;
+	int link = 0;
+
+	if (!phydev)
+		return;
 
 	spin_lock_irqsave(&priv->lock, flags);
-
 	if (phydev->link) {
-		if (phydev->duplex != priv->oldduplex) {
-			gemac_set_duplex(priv->EMAC_baseaddr, phydev->duplex);
-			priv->oldduplex = phydev->duplex;
-			new_state = 1;
-		}
+		if (priv->oldduplex != phydev->duplex ||
+		    priv->oldspeed != phydev->speed ||
+		    !priv->oldlink) {
+			MAC_SPEED mac_speed = SPEED_1000M;
+			int mac_duplex = (phydev->duplex == DUPLEX_FULL) ?
+					 DUP_FULL : DUP_HALF;
 
-		if (phydev->speed != priv->oldspeed) {
-			MAC_SPEED mac_speed;
-
-			switch (phydev->speed) {
-			case SPEED_10:
+			if (phydev->speed == SPEED_10)
 				mac_speed = SPEED_10M;
-				break;
-			case SPEED_100:
+			else if (phydev->speed == SPEED_100)
 				mac_speed = SPEED_100M;
-				break;
-			case SPEED_1000:
-			default:
-				mac_speed = SPEED_1000M;
-				break;
-			}
-			gemac_set_speed(priv->EMAC_baseaddr, mac_speed);
-			priv->oldspeed = phydev->speed;
-			new_state = 1;
-		}
 
-		if (!priv->oldlink) {
+			gemac_set_speed(priv->EMAC_baseaddr, mac_speed);
+			gemac_set_duplex(priv->EMAC_baseaddr, mac_duplex);
+			if (!priv->oldlink)
+				need_enable = true;
+
+			priv->oldduplex = phydev->duplex;
+			priv->oldspeed = phydev->speed;
 			priv->oldlink = 1;
-			new_state = 1;
+			speed = phydev->speed;
+			link = 1;
+			status_change = true;
 		}
 	} else if (priv->oldlink) {
+		/* Stop GEMAC on link-down so frames are not passed while link is down. */
+		gemac_disable(priv->EMAC_baseaddr);
 		priv->oldlink = 0;
-		priv->oldspeed = 0;
-		priv->oldduplex = -1;
-		new_state = 1;
+		priv->oldspeed = SPEED_UNKNOWN;
+		priv->oldduplex = DUPLEX_UNKNOWN;
+		status_change = true;
+	}
+	spin_unlock_irqrestore(&priv->lock, flags);
+
+	if (!status_change)
+		return;
+
+	if (link && !IS_ERR_OR_NULL(priv->pfe->clk_gem_tx) &&
+	    phy_interface_mode_is_rgmii(priv->phy_mode)) {
+		unsigned long rate = 2500000;
+
+		if (speed == SPEED_1000)
+			rate = 125000000;
+		else if (speed == SPEED_100)
+			rate = 25000000;
+		clk_set_rate(priv->pfe->clk_gem_tx, rate);
 	}
 
-	if (new_state)
-		phy_print_status(phydev);
+	if (need_enable) {
+		spin_lock_irqsave(&priv->lock, flags);
+		if (priv->oldlink && !READ_ONCE(priv->closing))
+			gemac_enable(priv->EMAC_baseaddr);
+		spin_unlock_irqrestore(&priv->lock, flags);
+	}
 
-	spin_unlock_irqrestore(&priv->lock, flags);
+	if (link)
+		pfe_phy_restore_led_mode(phydev);
+
+	phy_print_status(phydev);
 }
 
 /*
- * Restores this PHY's LED-adjacent shadow registers to their vendor-
- * matching values -- found by diffing raw register reads against the
- * 3.2.26 vendor kernel on the same board. Two prior fixes already
- * cover other real differences the same way: PHY_BRCM_RX_REFCLK_UNUSED
- * (see pfe_phy_init() below) stops bcm54612e_config_init() from
- * diverting LED4 to a CLK125 clock output, and this function's own ECR
- * write undoes that same config_init()'s global interrupt/event mask
- * (0x1000 here vs 0x0 on the vendor kernel, which never touches it).
- *
- * LEDS1 (shadow 0x0d, LED1/LED3 -- the "Link" LED): the generic
- * Broadcom config_init() shared by every non-SFP chip this driver
- * matches (drivers/net/phy/broadcom.c, right after the switch on
- * phy_id) unconditionally reprograms this pin pair from its hardware-
- * strap default (BCM_LED_SRC_LINKSPD1/LINKSPD2, 0x10 -- matching the
- * vendor kernel exactly, which never touches this register at all)
- * into BCM_LED_SRC_MULTICOLOR1 (0xaa) plus a Multicolor expansion-
- * register LINK_ACT encoding -- its own comment there says this is
- * meant for a single physical bi-color LED sharing both pins. This
- * board instead has two separate single-color LEDs wired to LED1 and
- * LED3 (confirmed: the vendor kernel's LED is lit *steady*, matching a
- * plain link-speed indicator, not a blink-on-activity one), so forcing
- * the bi-color pairing breaks that. Restored to the vendor-matching
- * encoding here -- though on its own this wasn't sufficient to light
- * it; see the RGMII_MODE write below for what actually was.
- *
- * Caller must run this after pfe_eth_start()/phy_start(), not right
- * after connecting -- see the comment at its one call site in
- * pfe_eth_open() for why (phy_start() unconditionally resumes the PHY,
- * which re-runs config_init and undoes this otherwise).
+ * Connects the PHY described by phy-handle. A missing phy-handle is not an
+ * error worth warning about (it only means "link will stay down"), so it is
+ * reported through @no_handle instead of an errno that of_phy_connect() could
+ * also return -- otherwise a genuine connect failure would be logged as
+ * "no phy-handle".
  */
-/*
- * RGMII Mode Selector (shadow 0x0b) -- not one of mainline's named LED
- * registers, but this is the exact register the vendor's WD-specific
- * bcm54610_config_init() hack (shared by BCM54610/BCM54612 in that
- * tree) writes as a side effect of what its own comment describes as
- * "disable half-duplex" (the real half-duplex-disable part is two
- * separate writes to MII regs 4/9; this shadow-0x0b write is a third,
- * distinct action the same function performs that this port never
- * carried over -- dismissed early on as "not LED-related" based on the
- * register's generic name alone, without checking the actual value).
- * A full blind register sweep (every shadow reg 0x00-0x1f, every
- * expansion reg on the three pages any BCM54xx code in this driver
- * selects) diffed against the same sweep on the vendor kernel turned up
- * this as the one meaningful difference among them: this port reads
- * 0x009 here (hardware default, untouched) vs the vendor kernel's
- * 0x08c -- which exactly matches the DATA field the WD hack's own raw
- * MDIO writes encode (phy_write(0x1C, 0xAC8C) -- VAL=0x0b, DATA=0x08c).
- * BCM54XX_SHD_RGMII_MODE is a real, documented-elsewhere-in-mainline
- * register (bcm_phy_write_shadow(..., BCM54XX_SHD_RGMII_MODE, 0) is
- * used for BCM50610/BCM50610M under PHY_BRCM_CLEAR_RGMII_MODE), so this
- * genuinely configures something -- unlike TOP_MISC_LED_CTL, which a
- * previous round found reads back unchanged no matter what's written
- * (likely mostly reserved bits for this chip), this one is confirmed
- * writable and vendor-nonzero. Not otherwise explained yet, but it's
- * the most concrete remaining lead after every named LED-selector
- * register was matched or forced with zero effect.
- */
-#define PFE_PHY_SHD_RGMII_MODE_VENDOR_VAL	0x08c
-
-static void pfe_phy_restore_led_mode(struct phy_device *phydev)
-{
-	/*
-	 * LEDS1 (LED1/LED3, the "Link" LED): restored to the vendor-
-	 * matching hardware-default encoding (LINKSPD1/LINKSPD2 -- real
-	 * link-speed indication, not a blunt "always on"). Confirmed on
-	 * real hardware (putty.log.213) that the LED actually responds now
-	 * that RGMII_MODE (below) is also fixed -- earlier rounds tried
-	 * this same LEDS1 value (and a forced-all-on variant) without
-	 * RGMII_MODE fixed and got nothing, so RGMII_MODE was the real
-	 * missing piece, not LEDS1's content.
-	 */
-	u16 leds1 = BCM54XX_SHD_LEDS1_LED1(BCM_LED_SRC_LINKSPD1) |
-		    BCM54XX_SHD_LEDS1_LED3(BCM_LED_SRC_LINKSPD2);
-
-	phy_write(phydev, MII_BCM54XX_SHD,
-		  MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_LEDS1) |
-		  MII_BCM54XX_SHD_DATA(leds1));
-
-	/*
-	 * ECR.IM (global interrupt/event mask): confirmed real difference
-	 * vs. the vendor kernel (0x1000 here vs 0x0 there, neither kernel
-	 * ever using a real hardware IRQ line for this PHY either way --
-	 * see git log for the full writeup). Clear it to match; harmless.
-	 */
-	phy_write(phydev, MII_BCM54XX_ECR, phy_read(phydev, MII_BCM54XX_ECR) & ~MII_BCM54XX_ECR_IM);
-
-	/* LEDS2 (LED0/LED2, "ACT"): deliberately left untouched -- this one
-	 * already works correctly on hardware defaults with no software
-	 * help on either kernel, so there's nothing to restore here.
-	 */
-
-	/*
-	 * RGMII Mode Selector (shadow 0x0b) -- the actual fix. Not one of
-	 * mainline's named LED registers; the vendor's WD-specific
-	 * bcm54610_config_init() hack (shared by BCM54610/BCM54612 in that
-	 * tree) writes this as a side effect of what its own comment calls
-	 * "disable half-duplex" (the real half-duplex-disable part is two
-	 * separate writes to MII regs 4/9; this shadow-0x0b write is a
-	 * third, distinct action that same function performs, dismissed
-	 * early in this investigation as "not LED-related" based on the
-	 * register's generic name alone). A full blind register sweep
-	 * (every shadow reg 0x00-0x1f, every expansion reg on the three
-	 * pages any BCM54xx code in this driver selects) diffed against the
-	 * same sweep on the vendor kernel turned up this as the one
-	 * meaningful difference among them: hardware default (untouched)
-	 * here vs. 0x08c on the vendor kernel -- exactly the DATA field the
-	 * WD hack's own raw MDIO writes encode. Confirmed on real hardware
-	 * (putty.log.213): with this written, the "Link" LED responds for
-	 * the first time in this entire investigation.
-	 */
-	phy_write(phydev, MII_BCM54XX_SHD,
-		  MII_BCM54XX_SHD_WRITE | MII_BCM54XX_SHD_VAL(BCM54XX_SHD_RGMII_MODE) |
-		  MII_BCM54XX_SHD_DATA(PFE_PHY_SHD_RGMII_MODE_VENDOR_VAL));
-}
-
-static int pfe_phy_init(struct net_device *dev)
+static int pfe_phy_init(struct net_device *dev, bool *no_handle)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 	struct device_node *phy_np;
 	struct phy_device *phydev;
 
+	*no_handle = false;
 	priv->oldlink = 0;
-	priv->oldspeed = 0;
-	priv->oldduplex = -1;
+	priv->oldspeed = SPEED_UNKNOWN;
+	priv->oldduplex = DUPLEX_UNKNOWN;
 
 	phy_np = of_parse_phandle(priv->of_node, "phy-handle", 0);
 	if (!phy_np) {
-		netdev_err(dev, "phy-handle not found\n");
+		*no_handle = true;
 		return -ENODEV;
 	}
 
-	/*
-	 * Real hardware regression found post-Stage-P8: only one of this
-	 * port's two LEDs showed activity, vs. both on the 3.2.26 vendor
-	 * kernel on the same board/cable/switch. Traced to
-	 * bcm54612e_config_init() (drivers/net/phy/broadcom.c) -- mainline-
-	 * only code that didn't exist in the vendor's 2012-era kernel --
-	 * which by default repurposes this PHY's LED4 pin as a CLK125
-	 * reference-clock output rather than leaving it as an LED, unless
-	 * told PHY_BRCM_RX_REFCLK_UNUSED. Nothing on this board consumes a
-	 * PHY-sourced 125 MHz reference clock (RGMII carries its own TXC/
-	 * RXC), so that repurposing silently darkens an LED that's supposed
-	 * to just show activity. of_phy_get_and_connect() has no way to set
-	 * phydev->dev_flags before phy_connect_direct() runs config_init(),
-	 * so this uses of_phy_connect() instead, which does
-	 * ("phy->dev_flags |= flags;" before connecting, drivers/net/mdio/
-	 * of_mdio.c) -- priv->phy_mode already comes from of_get_phy_mode()
-	 * in pfe_eth_probe_gem(), same as of_phy_get_and_connect() would
-	 * look up internally.
-	 */
-	phydev = of_phy_connect(dev, phy_np, pfe_eth_adjust_link,
-				 PHY_BRCM_RX_REFCLK_UNUSED, priv->phy_mode);
+	phydev = of_phy_connect(dev, phy_np, &pfe_eth_adjust_link,
+				0, priv->phy_mode);
 	of_node_put(phy_np);
-	if (!phydev) {
-		netdev_err(dev, "of_phy_connect() failed\n");
+	if (!phydev)
 		return -ENODEV;
-	}
 
 	priv->phydev = phydev;
 	phy_attached_info(phydev);
-
+	phy_start(phydev);
 	return 0;
 }
 
@@ -477,576 +335,1206 @@ static void pfe_phy_exit(struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 
+	if (!priv->phydev)
+		return;
+
+	phy_stop(priv->phydev);
 	phy_disconnect(priv->phydev);
 	priv->phydev = NULL;
 }
 
+/*
+ * Configure EMAC registers using the vendor GEMAC_CFG constants from emac.h
+ * before enabling EGPI/EMAC packet RX/TX.
+ */
+static void pfe_gemac_init(struct pfe_eth_priv_s *priv)
+{
+	GEMAC_CFG cfg = {
+		.mode = GMII,
+		.speed = SPEED_1000M,
+		.duplex = DUP_FULL,
+	};
+
+	lockdep_assert_held(&priv->lock);
+
+	if (phy_interface_mode_is_rgmii(priv->phy_mode))
+		cfg.mode = RGMII;
+	else if (priv->phy_mode == PHY_INTERFACE_MODE_RMII)
+		cfg.mode = RMII;
+	else if (priv->phy_mode == PHY_INTERFACE_MODE_SGMII)
+		cfg.mode = SGMII;
+	else if (priv->phy_mode == PHY_INTERFACE_MODE_MII)
+		cfg.mode = MII;
+
+	gemac_set_config(priv->EMAC_baseaddr, &cfg);
+	gemac_set_bus_width(priv->EMAC_baseaddr, 64);
+	gemac_allow_broadcast(priv->EMAC_baseaddr);
+	gemac_disable_copy_all(priv->EMAC_baseaddr);
+	gemac_disable_fcs_rx(priv->EMAC_baseaddr);
+	gemac_enable_1536_rx(priv->EMAC_baseaddr);
+}
+
+/* EGPI is initialized by gpi_init() in pfe_hw_init(); enable it here on open. */
 static void pfe_eth_start(struct pfe_eth_priv_s *priv)
 {
-	if (priv->phydev)
-		phy_start(priv->phydev);
-
-	hif_lib_tmu_queue_start(&priv->client, priv->low_tmuQ);
-	hif_lib_tmu_queue_start(&priv->client, priv->high_tmuQ);
-
 	gpi_enable(priv->GPI_baseaddr);
-	gemac_enable(priv->EMAC_baseaddr);
 }
 
 static void pfe_eth_stop(struct pfe_eth_priv_s *priv)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->lock, flags);
 	gemac_disable(priv->EMAC_baseaddr);
+	priv->oldlink = 0;
+	priv->oldspeed = SPEED_UNKNOWN;
+	priv->oldduplex = DUPLEX_UNKNOWN;
+	spin_unlock_irqrestore(&priv->lock, flags);
 	gpi_disable(priv->GPI_baseaddr);
-
-	hif_lib_tmu_queue_stop(&priv->client, priv->low_tmuQ);
-	hif_lib_tmu_queue_stop(&priv->client, priv->high_tmuQ);
-
-	if (priv->phydev)
-		phy_stop(priv->phydev);
 }
 
-/*
- * TX queue index this port always submits to. The client registers
- * EMAC_TXQ_CNT (16) SW queues (matching the vendor's per-packet
- * priority classification, pfe_eth_get_queuenum() in the vendor
- * driver), but this port doesn't implement any QoS classification --
- * everything goes on queue 0, the same "unclassified default" queue
- * traffic lands on in the vendor driver's own default configuration
- * (priv->default_priority, never set to anything else there either).
- */
-#define PFE_ETH_TXQ	0
-
-/*
- * Per-call cap on how many completed Tx descriptors hif_tx_done_process()
- * (called inside hif_lib_tx_get_next_complete(), Stage P5) will process
- * in one go -- distinct from pfe_hif.c's own private TX_FREE_MAX_COUNT
- * (64), which bounds the same call from the HIF ring's own housekeeping
- * path instead. 16 matches the vendor's TX_FREE_MAX_COUNT for this
- * client-level flush.
- */
-#define PFE_ETH_TX_FREE_MAX	16
-
-/*
- * Drain everything currently queued for this client/qno, copying each
- * buffer's payload into a freshly allocated skb rather than wrapping
- * the buffer itself with build_skb(). The buffer is dma_alloc_
- * coherent() memory (pfe_hif_lib.h's pfe_hif_spare_buf_get(), see the
- * comment there for why) and must go back to pfe_hif_spare_buf_put(),
- * never generic kfree() -- which rules out build_skb()/zero-copy, since
- * the network stack tears an skb's data down with kfree() once
- * head_frag is unset. This matches the vendor driver's own
- * pfe_eth_rx_skb(), which copies out of its (also specially-allocated,
- * GFP_DMA_NCNB) buffer pool for the same reason.
- *
- * Every normal Ethernet frame fits in one HIF descriptor (PFE_PKT_SIZE,
- * 1544, comfortably covers any standard MTU + headers), so the
- * multi-descriptor/jumbo reassembly the vendor's pfe_eth_rx_skb() does
- * (chaining fragments via skb_shinfo()->frag_list, tracked per-qno in
- * priv->skb_inflight[]) isn't ported -- if CL_DESC_FIRST and
- * CL_DESC_LAST aren't both set on the same descriptor, this port has
- * no way to reassemble it, so it's dropped instead of mishandled.
- */
-static void pfe_eth_rx_drain(struct pfe_eth_priv_s *priv, unsigned int qno)
+static void __pfe_eth_set_tx_irq_locked(struct pfe_eth_priv_s *priv, bool enable)
 {
-	struct net_device *dev = priv->dev;
-	unsigned int rx_ctrl, desc_ctrl;
-	void *buf_addr, *priv_data;
-	int length, offset;
-	struct sk_buff *skb;
-
-	for (;;) {
-		buf_addr = hif_lib_receive_pkt(&priv->client, qno, &length, &offset,
-						&rx_ctrl, &desc_ctrl, &priv_data);
-		if (!buf_addr)
-			break;
-
-		/*
-		 * hif_lib_receive_pkt() hands back the true base of the
-		 * dma_alloc_coherent() block (what build_skb() used to
-		 * need); pfe_hif_spare_buf_put() takes the same "usable"
-		 * (base + headroom) pointer pfe_hif_spare_buf_get() returns,
-		 * so every free below adds the headroom back.
-		 */
-		if (!(desc_ctrl & CL_DESC_FIRST) || !(desc_ctrl & CL_DESC_LAST)) {
-			net_warn_ratelimited("%s: dropping unsupported multi-descriptor packet (ctrl=%#x)\n",
-					      dev->name, desc_ctrl);
-			pfe_hif_spare_buf_put(buf_addr + PFE_PKT_HEADROOM);
-			dev->stats.rx_dropped++;
-			continue;
-		}
-
-		/* Zero-copy: wrap the whole fragment, the stack frees it
-		 * (skb_free_frag()) when done. offset already skips the
-		 * headroom + HIF header, and PFE_BUF_SIZE leaves room for
-		 * skb_shared_info after the packet area.
-		 */
-		skb = build_skb(buf_addr, PFE_BUF_SIZE);
-		if (!skb) {
-			pfe_hif_spare_buf_put(buf_addr + PFE_PKT_HEADROOM);
-			dev->stats.rx_dropped++;
-			continue;
-		}
-
-		skb_reserve(skb, offset);
-		skb_put(skb, length);
-
-		skb->dev = dev;
-		skb->protocol = eth_type_trans(skb, dev);
-		if ((dev->features & NETIF_F_RXCSUM) && (rx_ctrl & HIF_CTRL_RX_CHECKSUMMED))
-			skb->ip_summed = CHECKSUM_UNNECESSARY;
-		else
-			skb_checksum_none_assert(skb);
-
-		dev->stats.rx_packets++;
-		dev->stats.rx_bytes += length;
-
-		/* Runs inside the HIF NAPI poll (pfe_hif_rx_poll()), so GRO can
-		 * coalesce consecutive TCP segments before they hit the stack;
-		 * napi_complete_done() in the poll flushes whatever is held.
-		 */
-		napi_gro_receive(&priv->pfe->hif.napi, skb);
+	lockdep_assert_held(&priv->tx_clean_lock);
+	if (enable && !priv->tx_irq_requested) {
+		pfe_hif_request_tx_irq(&priv->pfe->hif, PFE_CL_GEM0);
+		priv->tx_irq_requested = true;
+	} else if (!enable && priv->tx_irq_requested) {
+		pfe_hif_release_tx_irq(&priv->pfe->hif, PFE_CL_GEM0);
+		priv->tx_irq_requested = false;
 	}
 }
 
-static int pfe_eth_event_handler(void *data, int event, int qno)
+static void __pfe_eth_update_txq_locked(struct pfe_eth_priv_s *priv,
+				      unsigned int stop_thres, bool force_stop,
+				      bool apply_stop_logic)
+{
+	struct net_device *dev = priv->dev;
+	struct netdev_queue *txq = netdev_get_tx_queue(dev, 0);
+	unsigned int avail = hif_lib_tx_avail(&priv->client);
+
+	lockdep_assert_held(&priv->tx_clean_lock);
+	if (unlikely(priv->closing || !netif_running(dev)))
+		return;
+
+	if (unlikely(netif_queue_stopped(dev)) &&
+	    avail >= priv->tx_wake_thres) {
+		priv->tx_wake_thres = PFE_TX_WAKE_THRES;
+		priv->sw_stats.tx_queue_wakes++;
+		netif_wake_queue(dev);
+	}
+
+	if (apply_stop_logic) {
+		unsigned int wake_thres = max_t(unsigned int, PFE_TX_WAKE_THRES,
+						stop_thres);
+
+		if (unlikely(avail < stop_thres) ||
+		    (force_stop && avail < wake_thres)) {
+			priv->tx_wake_thres = wake_thres;
+			if (!netif_queue_stopped(dev)) {
+				netif_stop_queue(dev);
+				priv->sw_stats.tx_queue_stops++;
+			}
+			__pfe_eth_set_tx_irq_locked(priv, true);
+
+			/*
+			 * Re-check after unmasking TX IRQ so a completion that
+			 * raced with enabling the IRQ cannot leave the queue
+			 * wedged until tx_timeout.
+			 */
+			if (hif_lib_tx_avail(&priv->client) < wake_thres) {
+				struct pfe_tx_done_batch recheck;
+
+				hif_tx_done_process(&priv->pfe->hif,
+						    TX_FREE_MAX_COUNT, &recheck);
+				if (recheck.pkts && likely(priv->tx_wake_thres))
+					netdev_completed_queue(dev, recheck.pkts,
+							       recheck.bytes);
+				avail = hif_lib_tx_avail(&priv->client);
+			}
+
+			if (unlikely(netif_queue_stopped(dev)) &&
+			    avail >= priv->tx_wake_thres) {
+				priv->tx_wake_thres = PFE_TX_WAKE_THRES;
+				priv->sw_stats.tx_queue_wakes++;
+				netif_wake_queue(dev);
+			}
+		} else if (unlikely(netif_xmit_stopped(txq))) {
+			struct pfe_tx_done_batch recheck;
+
+			__pfe_eth_set_tx_irq_locked(priv, true);
+			/* A completion may have raced with the unmask. */
+			hif_tx_done_process(&priv->pfe->hif, TX_FREE_MAX_COUNT,
+					    &recheck);
+			if (recheck.pkts && likely(priv->tx_wake_thres))
+				netdev_completed_queue(dev, recheck.pkts,
+						       recheck.bytes);
+			avail = hif_lib_tx_avail(&priv->client);
+			if (unlikely(netif_queue_stopped(dev)) &&
+			    avail >= priv->tx_wake_thres) {
+				priv->tx_wake_thres = PFE_TX_WAKE_THRES;
+				priv->sw_stats.tx_queue_wakes++;
+				netif_wake_queue(dev);
+			}
+		}
+	}
+
+	if (priv->tx_irq_requested && !netif_xmit_stopped(txq))
+		__pfe_eth_set_tx_irq_locked(priv, false);
+}
+
+/*
+ * Reclaim completed TX descriptors from the HIF ring and update BQL/queue
+ * state for GEM0 in a single flat pass under tx_clean_lock.
+ */
+static unsigned int pfe_eth_poll_tx(struct pfe_eth_priv_s *priv, int reap_count,
+				    unsigned int stop_thres, bool force_stop,
+				    bool apply_stop_logic)
+{
+	struct pfe_hif *hif = &priv->pfe->hif;
+	struct pfe_tx_done_batch batch;
+
+	spin_lock_bh(&priv->tx_clean_lock);
+	if (unlikely(priv->closing || !netif_running(priv->dev))) {
+		spin_unlock_bh(&priv->tx_clean_lock);
+		return 0;
+	}
+
+	hif_tx_done_process(hif, reap_count, &batch);
+	if (batch.pkts && likely(priv->tx_wake_thres))
+		netdev_completed_queue(priv->dev, batch.pkts, batch.bytes);
+
+	__pfe_eth_update_txq_locked(priv, stop_thres, force_stop,
+				    apply_stop_logic);
+	spin_unlock_bh(&priv->tx_clean_lock);
+
+	return hif_lib_tx_avail(&priv->client);
+}
+
+static void pfe_eth_tx_done(void *data, unsigned int pkts, unsigned int bytes)
 {
 	struct pfe_eth_priv_s *priv = data;
 
-	switch (event) {
-	case EVENT_RX_PKT_IND:
-		pfe_eth_rx_drain(priv, qno);
-		/* Edge-triggered -- re-arm so the next arrival indicates
-		 * again (see hif_lib_event_handler_start()'s own comment).
-		 */
-		hif_lib_event_handler_start(&priv->client, EVENT_RX_PKT_IND, qno);
-		break;
-	default:
-		break;
+	spin_lock_bh(&priv->tx_clean_lock);
+	if (unlikely(priv->closing || !netif_running(priv->dev))) {
+		spin_unlock_bh(&priv->tx_clean_lock);
+		return;
 	}
-
-	return 0;
+	if (pkts && likely(priv->tx_wake_thres))
+		netdev_completed_queue(priv->dev, pkts, bytes);
+	__pfe_eth_update_txq_locked(priv, 0, false, false);
+	spin_unlock_bh(&priv->tx_clean_lock);
 }
 
 /*
- * Free skbs for Tx descriptors the hardware has finished with. Called
- * both opportunistically after every send (so the ring doesn't fill up
- * under sustained traffic) and forced on close() (so nothing referenced
- * by the about-to-be-freed tx_qbase leaks -- see pfe_eth_close()).
+ * Direct RX callback invoked from pfe_hif_rx_process() inside HIF NAPI poll.
+ * Wraps the page_pool fragment via build_skb() + skb_mark_for_recycle() and
+ * passes it to GRO.
  */
-static void pfe_eth_flush_txq(struct pfe_eth_priv_s *priv, int qno, int count)
+static void pfe_eth_rx_pkt(void *data, struct page *rx_page,
+			   unsigned int rx_offset, unsigned int len,
+			   unsigned int offset, u32 client_ctrl)
 {
+	struct pfe_eth_priv_s *priv = data;
+	struct net_device *dev = priv->dev;
+	void *buf_addr = page_address(rx_page) + rx_offset;
 	struct sk_buff *skb;
-	unsigned int flags;
 
-	while (count-- > 0) {
-		skb = hif_lib_tx_get_next_complete(&priv->client, qno, &flags, PFE_ETH_TX_FREE_MAX);
-		if (!skb)
-			break;
+	BUILD_BUG_ON(PFE_PKT_HEADROOM + PFE_PKT_SIZE +
+		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) > PFE_BUF_SIZE);
+	BUILD_BUG_ON(PFE_RX_MAX_DMA_LEN +
+		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) > PFE_BUF_SIZE);
 
-		if (flags & HIF_DATA_VALID)
-			dev_kfree_skb_any(skb);
+	if (unlikely(READ_ONCE(priv->closing) || !netif_running(dev) ||
+		     len < ETH_HLEN || offset > PFE_RX_MAX_DMA_LEN ||
+		     len > PFE_RX_MAX_DMA_LEN - offset)) {
+		page_pool_put_full_page(priv->pfe->hif.rx_pool, rx_page, true);
+		dev_core_stats_rx_dropped_inc(dev);
+		return;
 	}
+
+	skb = build_skb(buf_addr, PFE_BUF_SIZE);
+	if (unlikely(!skb)) {
+		page_pool_put_full_page(priv->pfe->hif.rx_pool, rx_page, true);
+		dev_core_stats_rx_dropped_inc(dev);
+		return;
+	}
+	skb_mark_for_recycle(skb);
+	skb_reserve(skb, offset);
+	skb_put(skb, len);
+	skb->dev = dev;
+	skb->protocol = eth_type_trans(skb, dev);
+	if ((dev->features & NETIF_F_RXCSUM) && (client_ctrl & HIF_CTRL_RX_CHECKSUMMED))
+		skb->ip_summed = CHECKSUM_UNNECESSARY;
+	else
+		skb_checksum_none_assert(skb);
+	dev_sw_netstats_rx_add(dev, len);
+	napi_gro_receive(&priv->pfe->hif.napi, skb);
 }
 
 /*
- * Layout of the CLASS PE firmware's phy_port[] array (vendor tree's
- * pfe/pfe/c2000/common/types.h -- "struct itf { void *phys; u8 type;
- * u8 index; }" padded to 8 bytes, then "struct physical_port { struct
- * itf itf; u8 mac_addr[6]; u8 id; }" padded to 16 -- confirmed via
- * readelf -sW against our own firmware/ls1024a-pfe/class_c2000.elf:
- * phy_port @ 0x1610, size 80 = 5 * 16 (MAX_PHY_PORTS = GEM_PORTS(3) +
- * MAX_WIFI_VAPS(2) in that build)).
+ * Program the PFE Class PE DMEM port table so firmware associates incoming
+ * frames on GEM0 with interface index 0 and the primary MAC address.
  */
 #define PHY_PORT_STRUCT_SIZE	16
 #define PHY_PORT_ITF_INDEX_OFF	5
 #define PHY_PORT_MAC_ADDR_OFF	8
 
-/*
- * Without this, the CLASS PE firmware never learns this port's MAC
- * address or interface index -- confirmed on real hardware to be
- * required for the firmware to forward any received frame to the host
- * at all: TX worked fine without it, but RX stayed at 0 packets
- * forever, even after minutes of real broadcast/DHCP traffic on the
- * wire. This mirrors two of the DMEM writes the vendor host driver's
- * pfe_ctrl_set_eth_state()/CMD_TX_ENABLE made as a side effect of an
- * FCI command this port doesn't implement (see pfe_ctrl.h's banner for
- * why the FCI apparatus itself isn't ported) -- done directly here
- * instead of routing through that dropped command-handler machinery.
- * Vendor's own onif/bridge registration (add_onif()/
- * bridge_interface_register(), also part of that same FCI init path)
- * is genuinely bridging-specific (forwarding *between* GEM0/1/2) and
- * isn't needed for this port's "receive my own traffic, deliver it to
- * my own HIF client" case.
- */
 static void pfe_eth_class_register_port(struct pfe_eth_priv_s *priv)
 {
-	unsigned long base = priv->pfe->class_phy_port_dmem + priv->id * PHY_PORT_STRUCT_SIZE;
+	unsigned long base;
+	u8 mac_padded[8] = { 0 };
 	int id;
 
+	if (!priv->pfe->class_phy_port_dmem)
+		return;
+	base = priv->pfe->class_phy_port_dmem;
+	memcpy(mac_padded, priv->dev->dev_addr, ETH_ALEN);
+	mac_padded[ETH_ALEN] = 0;
 	for (id = CLASS0_ID; id <= CLASS_MAX_ID; id++) {
-		pe_dmem_write(id, priv->id, base + PHY_PORT_ITF_INDEX_OFF, 1);
-		pe_dmem_memcpy_to32(id, base + PHY_PORT_MAC_ADDR_OFF, priv->dev->dev_addr, ETH_ALEN);
+		pe_dmem_write(id, 0, base + PHY_PORT_ITF_INDEX_OFF, 1);
+		pe_dmem_memcpy_to32(id, base + PHY_PORT_MAC_ADDR_OFF,
+				    mac_padded, sizeof(mac_padded));
 	}
+}
+
+static void pfe_eth_apply_rxcsum_feature_locked(struct pfe_eth_priv_s *priv,
+						netdev_features_t features)
+{
+	lockdep_assert_held(&priv->lock);
+	if (features & NETIF_F_RXCSUM)
+		gemac_enable_rx_checksum_offload(priv->EMAC_baseaddr);
+	else
+		gemac_disable_rx_checksum_offload(priv->EMAC_baseaddr);
+}
+
+static void pfe_eth_apply_rxcsum_feature(struct pfe_eth_priv_s *priv,
+					 netdev_features_t features)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->lock, flags);
+	pfe_eth_apply_rxcsum_feature_locked(priv, features);
+	spin_unlock_irqrestore(&priv->lock, flags);
 }
 
 static int pfe_eth_open(struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 	struct hif_client_s *client = &priv->client;
+	unsigned long flags;
 	MAC_ADDR addr;
 	int rc;
+	bool no_phy_handle;
+
+	if (!is_valid_ether_addr(dev->dev_addr)) {
+		netdev_err(dev, "invalid MAC address\n");
+		return -EADDRNOTAVAIL;
+	}
 
 	memset(client, 0, sizeof(*client));
-	client->id = PFE_CL_GEM0 + priv->id;
+	client->id = PFE_CL_GEM0;
 	client->tx_qn = EMAC_TXQ_CNT;
 	client->rx_qn = EMAC_RXQ_CNT;
 	client->tx_qsize = EMAC_TXQ_DEPTH;
 	client->rx_qsize = EMAC_RXQ_DEPTH;
 	client->priv = priv;
 	client->pfe = priv->pfe;
-	client->event_handler = pfe_eth_event_handler;
+	client->tx_clean_lock = &priv->tx_clean_lock;
+	client->rx_pkt = pfe_eth_rx_pkt;
+	client->tx_done = pfe_eth_tx_done;
+
+	spin_lock_bh(&priv->tx_clean_lock);
+	WRITE_ONCE(priv->closing, false);
+	priv->tx_wake_thres = PFE_TX_WAKE_THRES;
+	priv->tx_irq_requested = false;
+	netdev_reset_queue(dev);
+	spin_unlock_bh(&priv->tx_clean_lock);
 
 	rc = hif_lib_client_register(client);
 	if (rc) {
-		netdev_err(dev, "hif_lib_client_register(%d) failed: %d\n", client->id, rc);
+		netdev_err(dev, "hif_lib_client_register(GEM0) failed: %d\n", rc);
+		spin_lock_bh(&priv->tx_clean_lock);
+		WRITE_ONCE(priv->closing, true);
+		spin_unlock_bh(&priv->tx_clean_lock);
 		return rc;
 	}
 
-	pfe_gemac_init(priv);
-
-	if (!is_valid_ether_addr(dev->dev_addr)) {
-		netdev_err(dev, "invalid MAC address\n");
-		rc = -EADDRNOTAVAIL;
-		goto err_addr;
-	}
-
-	/*
-	 * gemac_set_laddrN() takes a MAC_ADDR {u32 bottom; u32 top;} pair.
-	 * The vendor driver gets there via (MAC_ADDR *)dev->dev_addr, which
-	 * reads 2 bytes past the end of the 6-byte dev_addr[] array -- build
-	 * the pair explicitly instead of copying that over-read.
-	 */
 	addr.bottom = get_unaligned_le32(dev->dev_addr);
 	addr.top = get_unaligned_le16(dev->dev_addr + 4);
+
+	spin_lock_irqsave(&priv->lock, flags);
+	pfe_gemac_init(priv);
+	pfe_eth_apply_rxcsum_feature_locked(priv, dev->features);
 	gemac_set_laddrN(priv->EMAC_baseaddr, &addr, 1);
+	spin_unlock_irqrestore(&priv->lock, flags);
 
 	pfe_eth_class_register_port(priv);
-
-	if (of_property_present(priv->of_node, "phy-handle")) {
-		rc = pfe_phy_init(dev);
-		if (rc) {
-			netdev_err(dev, "pfe_phy_init() failed: %d\n", rc);
-			goto err_addr;
-		}
-	} else {
-		netdev_info(dev, "no phy-handle in DT yet -- link will stay down\n");
-	}
-
 	pfe_eth_start(priv);
 
-	/*
-	 * Must run after pfe_eth_start(), not right after connecting in
-	 * pfe_phy_init() -- confirmed on real hardware (putty.log.203/204/
-	 * 205) that the write lands fine at connect() time but is gone
-	 * again by the time link-up is reported a few ms later. Root cause:
-	 * pfe_eth_start()'s phy_start() unconditionally calls
-	 * __phy_resume() (drivers/net/phy/phy.c) regardless of whether the
-	 * PHY was ever actually suspended, which for this driver calls
-	 * bcm54xx_resume() -> ends by re-running bcm54xx_config_init() --
-	 * the exact function whose LED1/LED3 multicolor override and ECR
-	 * interrupt masking this fix exists to undo. of_phy_connect()
-	 * itself already goes through the same config_init/resume dance
-	 * once internally (phy_attach_direct() calls phy_init_hw() then
-	 * unconditionally phy_resume()), so the value written in
-	 * pfe_phy_init() never had a chance regardless -- this is the
-	 * first point after phy_start() where it can actually stick.
-	 */
-	if (priv->phydev)
-		pfe_phy_restore_led_mode(priv->phydev);
+	rc = pfe_phy_init(dev, &no_phy_handle);
+	if (no_phy_handle) {
+		netdev_info(dev, "no phy-handle in DT -- link will stay down\n");
+		netif_carrier_off(dev);
+	} else if (rc) {
+		netdev_warn(dev, "failed to connect PHY (%d) -- link will stay down\n",
+			    rc);
+		netif_carrier_off(dev);
+	}
 
 	netif_start_queue(dev);
 
 	return 0;
-
-err_addr:
-	hif_lib_client_unregister(client);
-	return rc;
 }
 
 static int pfe_eth_close(struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
+	int retries = 100;
 
-	netif_stop_queue(dev);
+	/* Ensure a single max-SG packet can never deadlock stop/wake thresholds. */
+	BUILD_BUG_ON(PFE_TX_STOP_THRES < PFE_TX_MAX_SG_DESCS);
+	BUILD_BUG_ON(PFE_TX_WAKE_THRES < PFE_TX_STOP_THRES);
 
-	pfe_eth_stop(priv);
+	spin_lock_bh(&priv->tx_clean_lock);
+	WRITE_ONCE(priv->closing, true);
+	__pfe_eth_set_tx_irq_locked(priv, false);
+	spin_unlock_bh(&priv->tx_clean_lock);
 
+	netif_tx_disable(dev);
+
+	/*
+	 * Drain in-flight TX while the PFE can still transmit: disabling
+	 * GEMAC/EGPI first can leave the ring full until the drain times out.
+	 */
+	while (hif_lib_tx_pending(&priv->client) && retries-- > 0) {
+		struct pfe_tx_done_batch batch;
+
+		spin_lock_bh(&priv->tx_clean_lock);
+		hif_tx_done_process(&priv->pfe->hif, HIF_TX_DESC_NT, &batch);
+		if (batch.pkts && likely(priv->tx_wake_thres))
+			netdev_completed_queue(dev, batch.pkts, batch.bytes);
+		spin_unlock_bh(&priv->tx_clean_lock);
+
+		if (!hif_lib_tx_pending(&priv->client))
+			break;
+		usleep_range(100, 200);
+	}
+	if (unlikely(hif_lib_tx_pending(&priv->client)))
+		netdev_warn(dev, "closing with %u pending TX descriptors\n",
+			    hif_lib_tx_pending(&priv->client));
+
+	/*
+	 * Stop and disconnect PHY BEFORE disabling GEMAC so phylib cannot run
+	 * pfe_eth_adjust_link() concurrently and re-enable GEMAC during close.
+	 */
 	if (priv->phydev)
 		pfe_phy_exit(dev);
 
-	/*
-	 * Force-flush every Tx descriptor still in flight before releasing
-	 * tx_qbase (inside hif_lib_client_unregister()) -- otherwise any
-	 * skb pointer sitting in a not-yet-completed descriptor leaks,
-	 * since the memory holding that pointer is about to be freed out
-	 * from under it. EMAC_TXQ_DEPTH (1024) bounds the loop.
-	 */
-	pfe_eth_flush_txq(priv, PFE_ETH_TXQ, EMAC_TXQ_DEPTH);
+	pfe_eth_stop(priv);
 
+	/* Unregisters client, runs synchronize_rcu(), and calls napi_synchronize(). */
 	hif_lib_client_unregister(&priv->client);
 
+	spin_lock_bh(&priv->tx_clean_lock);
+	priv->tx_wake_thres = 0;
+	netdev_reset_queue(dev);
+	spin_unlock_bh(&priv->tx_clean_lock);
 	return 0;
 }
 
-static netdev_tx_t pfe_eth_send_one(struct sk_buff *skb, struct net_device *dev)
+static void pfe_eth_unmap_segs(struct device *dma_dev,
+			       const struct pfe_tx_sg_seg *segs,
+			       unsigned int count)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		if (segs[i].map_type == PFE_TX_MAP_SINGLE)
+			dma_unmap_single(dma_dev, segs[i].dma, segs[i].len,
+					 DMA_TO_DEVICE);
+		else if (segs[i].map_type == PFE_TX_MAP_PAGE)
+			dma_unmap_page(dma_dev, segs[i].dma, segs[i].len,
+				       DMA_TO_DEVICE);
+	}
+}
+
+/*
+ * DMA-map the linear head (including the prepended struct hif_hdr) and any
+ * paged skb fragments into @segs in a single pass.
+ */
+static int pfe_eth_map_skb(struct device *dma_dev,
+			   const struct sk_buff *skb,
+			   u8 *head_ptr, unsigned int head_len,
+			   struct pfe_tx_sg_seg *segs,
+			   unsigned int *nr_segs)
+{
+	unsigned int nr_frags = skb_shinfo(skb)->nr_frags;
+	unsigned int count = 0;
+	unsigned int rem = head_len;
+	u8 *ptr = head_ptr;
+	unsigned int i;
+
+	while (rem > 0) {
+		unsigned int chunk = min_t(unsigned int, rem, PFE_HIF_MAX_BD_LEN);
+
+		if (unlikely(count >= PFE_TX_MAX_SG_DESCS)) {
+			pfe_eth_unmap_segs(dma_dev, segs, count);
+			return -E2BIG;
+		}
+		segs[count].dma = dma_map_single(dma_dev, ptr, chunk,
+						 DMA_TO_DEVICE);
+		if (unlikely(dma_mapping_error(dma_dev, segs[count].dma))) {
+			pfe_eth_unmap_segs(dma_dev, segs, count);
+			return -ENOMEM;
+		}
+		segs[count].len = chunk;
+		segs[count].map_type = PFE_TX_MAP_SINGLE;
+		segs[count].flags = 0;
+		count++;
+		ptr += chunk;
+		rem -= chunk;
+	}
+
+	for (i = 0; i < nr_frags; i++) {
+		const skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
+		unsigned int flen = skb_frag_size(frag);
+		unsigned int off = 0;
+
+		while (flen > 0) {
+			unsigned int chunk = min_t(unsigned int, flen,
+						   PFE_HIF_MAX_BD_LEN);
+
+			if (unlikely(count >= PFE_TX_MAX_SG_DESCS)) {
+				pfe_eth_unmap_segs(dma_dev, segs, count);
+				return -E2BIG;
+			}
+			segs[count].dma =
+				skb_frag_dma_map(dma_dev, frag, off,
+						 chunk, DMA_TO_DEVICE);
+			if (unlikely(dma_mapping_error(dma_dev,
+						       segs[count].dma))) {
+				pfe_eth_unmap_segs(dma_dev, segs, count);
+				return -ENOMEM;
+			}
+			segs[count].len = chunk;
+			segs[count].map_type = PFE_TX_MAP_PAGE;
+			segs[count].flags = 0;
+			count++;
+			off += chunk;
+			flen -= chunk;
+		}
+	}
+
+	/* The last descriptor of a packet always terminates the frame. */
+	if (likely(count))
+		segs[count - 1].flags = PFE_TX_SEG_LIFM;
+
+	*nr_segs = count;
+	return 0;
+}
+
+/*
+ * Upper bound on the descriptors a TCP GSO skb needs: two per segment (one
+ * hif_tso_hdr plus one repeated Ethernet/IP/TCP header) and one payload piece
+ * per segment, plus at most one extra piece wherever a segment boundary falls
+ * inside a fragment.
+ */
+static unsigned int pfe_eth_tso_desc_bound(const struct sk_buff *skb)
+{
+	const struct skb_shared_info *sh = skb_shinfo(skb);
+	unsigned int sh_len = skb_transport_offset(skb) + tcp_hdrlen(skb);
+	unsigned int payload;
+	unsigned int segs;
+
+	if (unlikely(!sh->gso_size || skb->len <= sh_len))
+		return ~0U;
+
+	payload = skb->len - sh_len;
+	segs = DIV_ROUND_UP(payload, sh->gso_size);
+	if (segs > PFE_TSO_MAX_SEGS)
+		return ~0U;
+
+	return 3 * segs + sh->nr_frags;
+}
+
+/*
+ * Build the descriptor plan for a TCP GSO skb that the PFE firmware can
+ * segment itself: per segment a hif_tso_hdr descriptor, a repetition of the
+ * Ethernet/IP/TCP header mapped only once, and the payload cut at the segment
+ * boundary with LIFM on the descriptor that ends it.
+ */
+static int pfe_eth_build_tso(struct device *dma_dev, struct sk_buff *skb,
+			     struct pfe_eth_priv_s *priv,
+			     unsigned int *nr_segs, unsigned int *nr_tso,
+			     unsigned int *wire_segs)
+{
+	struct pfe_tx_sg_seg *segs = priv->tx_segs;
+	struct hif_tso_hdr *tso = priv->tx_tso;
+	struct skb_shared_info *sh = skb_shinfo(skb);
+	unsigned int sh_len = skb_transport_offset(skb) + tcp_hdrlen(skb);
+	unsigned int l3l4_len = sh_len - skb_network_offset(skb);
+	unsigned int tso_len_base = l3l4_len;
+	unsigned int payload = skb->len - sh_len;
+	unsigned int gso_size = sh->gso_size;
+	unsigned int gso_segs = DIV_ROUND_UP(payload, gso_size);
+	unsigned int lin_off = sh_len;
+	unsigned int lin_left = skb_headlen(skb) - sh_len;
+	unsigned int frag_idx = 0;
+	unsigned int frag_off = 0;
+	unsigned int frag_left = 0;
+	unsigned int count = 0;
+	unsigned int ntso = 0;
+	unsigned int seq = ntohl(tcp_hdr(skb)->seq);
+	unsigned int ip_id;
+	dma_addr_t hdr_dma;
+	u32 ctrl;
+	unsigned int s;
+	int rc = -EINVAL;
+
+	*nr_segs = 0;
+	*nr_tso = 0;
+	*wire_segs = 0;
+
+	if (unlikely(!payload || !gso_size || sh_len > skb_headlen(skb) ||
+		     gso_segs > PFE_TSO_MAX_SEGS || skb->len > PFE_TSO_MAX_SIZE))
+		return -EINVAL;
+	if (unlikely(sh->gso_segs && sh->gso_segs != gso_segs))
+		return -EINVAL;
+
+	if (skb->protocol == htons(ETH_P_IP)) {
+		ip_id = ntohs(ip_hdr(skb)->id);
+		ctrl = HIF_CTRL_TX_CHECKSUM | HIF_CTRL_TX_TSO;
+	} else if (skb->protocol == htons(ETH_P_IPV6)) {
+		ip_id = 0;
+		ctrl = HIF_CTRL_TX_CHECKSUM | HIF_CTRL_TX_TSO6;
+		/*
+		 * hif_tso_hdr.ip_len carries the L3 length and is correct as-is
+		 * for IPv4, where ip.tot_len counts the IPv4 header. The IPv6
+		 * analogue, ip6.payload_len, does not count the fixed 40-byte
+		 * header (it does count extension headers), so pass the length
+		 * from after that header. Requires the firmware to write the
+		 * field verbatim into payload_len.
+		 */
+		tso_len_base = l3l4_len - sizeof(struct ipv6hdr);
+	} else {
+		return -EINVAL;
+	}
+
+	hdr_dma = dma_map_single(dma_dev, skb->data, sh_len, DMA_TO_DEVICE);
+	if (unlikely(dma_mapping_error(dma_dev, hdr_dma)))
+		return -ENOMEM;
+
+	for (s = 0; s < gso_segs; s++) {
+		unsigned int s_len = min_t(unsigned int, gso_size, payload);
+		unsigned int rem;
+
+		payload -= s_len;
+
+		if (unlikely(count + 2 > PFE_TX_MAX_SG_DESCS))
+			goto out;
+
+		/* Per-segment header consumed by the PFE segmentation firmware. */
+		segs[count].dma = 0;
+		segs[count].len = sizeof(struct hif_tso_hdr);
+		segs[count].map_type = PFE_TX_MAP_TSO_HDR;
+		segs[count].flags = 0;
+		count++;
+
+		/*
+		 * The last segment of the chain carries HIF_CTRL_TX_TSO_END, as
+		 * the vendor driver does (pfe_tso(): "segment == gso_segs - 1").
+		 * The firmware treats a segment without it as an intermediate one
+		 * of a longer chain, which changes how the TCP flags of that
+		 * segment are patched -- so omitting it is not a no-op.
+		 */
+		if (s == gso_segs - 1)
+			ctrl |= HIF_CTRL_TX_TSO_END;
+
+		tso[ntso].pkt_hdr.client_id = PFE_CL_GEM0;
+		tso[ntso].pkt_hdr.qNo = PFE_ETH_TXQ;
+		tso[ntso].pkt_hdr.client_ctrl = ctrl & 0xFFFF;
+		tso[ntso].pkt_hdr.client_ctrl1 = ctrl >> 16;
+		tso[ntso].ip_off = skb_network_offset(skb);
+		tso[ntso].ip_id = ip_id;
+		/*
+		 * IPv4: ip.tot_len, counted from the network header. IPv6:
+		 * ip6.payload_len, which excludes the fixed IPv6 header.
+		 */
+		tso[ntso].ip_len = tso_len_base + s_len;
+		tso[ntso].tcp_off = skb_transport_offset(skb);
+		tso[ntso].tcp_seq = seq;
+		ntso++;
+
+		/* Ethernet/IP/TCP header: mapped once, referenced per segment. */
+		segs[count].dma = hdr_dma;
+		segs[count].len = sh_len;
+		segs[count].map_type = s ? PFE_TX_MAP_REUSE : PFE_TX_MAP_SINGLE;
+		segs[count].flags = 0;
+		count++;
+
+		rem = s_len;
+		while (rem) {
+			unsigned int chunk;
+			dma_addr_t dma;
+
+			if (unlikely(count >= PFE_TX_MAX_SG_DESCS))
+				goto out;
+
+			if (lin_left) {
+				chunk = min_t(unsigned int, rem, lin_left);
+				dma = dma_map_single(dma_dev, skb->data + lin_off,
+						     chunk, DMA_TO_DEVICE);
+				if (unlikely(dma_mapping_error(dma_dev, dma))) {
+					rc = -ENOMEM;
+					goto out;
+				}
+				segs[count].map_type = PFE_TX_MAP_SINGLE;
+				lin_off += chunk;
+				lin_left -= chunk;
+			} else {
+				const skb_frag_t *frag;
+
+				if (!frag_left) {
+					if (unlikely(frag_idx >= sh->nr_frags))
+						goto out;
+					frag_left = skb_frag_size(&sh->frags[frag_idx]);
+					frag_off = 0;
+					if (unlikely(!frag_left)) {
+						frag_idx++;
+						continue;
+					}
+				}
+				frag = &sh->frags[frag_idx];
+				chunk = min_t(unsigned int, rem, frag_left);
+				dma = skb_frag_dma_map(dma_dev, frag, frag_off,
+						       chunk, DMA_TO_DEVICE);
+				if (unlikely(dma_mapping_error(dma_dev, dma))) {
+					rc = -ENOMEM;
+					goto out;
+				}
+				segs[count].map_type = PFE_TX_MAP_PAGE;
+				frag_off += chunk;
+				frag_left -= chunk;
+				if (!frag_left)
+					frag_idx++;
+			}
+
+			segs[count].dma = dma;
+			segs[count].len = chunk;
+			rem -= chunk;
+			segs[count].flags = rem ? 0 : PFE_TX_SEG_LIFM;
+			count++;
+		}
+
+		seq += s_len;
+		ip_id++;
+	}
+
+	*nr_segs = count;
+	*nr_tso = ntso;
+	*wire_segs = gso_segs;
+	return 0;
+
+out:
+	*nr_segs = count;
+	*nr_tso = ntso;
+	return rc;
+}
+
+static netdev_tx_t pfe_eth_send_frame(struct sk_buff *skb, struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
+	struct device *dma_dev = priv->pfe->hif.dev;
+	struct pfe_tx_sg_seg *segs = priv->tx_segs;
+	unsigned int nr_segs = 0;
+	unsigned int pkt_len;
+	unsigned int avail;
 	u32 ctrl = 0;
+	int rc;
 
-	/* The class PE computes the IPv4 header and TCP/UDP checksums when
-	 * HIF_CTRL_TX_CHECKSUM is set in the HIF header (vendor
-	 * pfe_eth_send_packet() does the same for CHECKSUM_PARTIAL).
-	 */
+	BUILD_BUG_ON(ETH_FRAME_LEN + VLAN_HLEN + sizeof(struct hif_hdr) >
+		     PFE_HIF_MAX_BD_LEN);
+
 	if (skb->ip_summed == CHECKSUM_PARTIAL)
 		ctrl = HIF_CTRL_TX_CHECKSUM;
 
-	if (skb_headroom(skb) < sizeof(struct hif_hdr) &&
-	    pskb_expand_head(skb, sizeof(struct hif_hdr), 0, GFP_ATOMIC)) {
-		dev_kfree_skb_any(skb);
-		dev->stats.tx_dropped++;
+	if (skb_is_nonlinear(skb) && skb_has_frag_list(skb) &&
+	    unlikely(skb_linearize(skb)))
+		goto drop_skb;
+
+	if (unlikely(eth_skb_pad(skb))) {
+		dev_core_stats_tx_dropped_inc(dev);
 		return NETDEV_TX_OK;
 	}
 
-	if (skb_linearize(skb)) {
-		dev_kfree_skb_any(skb);
-		dev->stats.tx_dropped++;
-		return NETDEV_TX_OK;
+	pkt_len = skb->len;
+	if (skb_headlen(skb) < min_t(unsigned int, pkt_len, PFE_TX_MIN_HEADLEN) &&
+	    unlikely(!pskb_may_pull(skb, min_t(unsigned int, pkt_len, PFE_TX_MIN_HEADLEN))))
+		goto drop_skb;
+
+	if (unlikely(skb_cow_head(skb, sizeof(struct hif_hdr)) < 0))
+		goto drop_skb;
+
+	hif_lib_prepare_hdr(skb->data, PFE_CL_GEM0, PFE_ETH_TXQ, ctrl);
+
+	rc = pfe_eth_map_skb(dma_dev, skb,
+			     skb->data - sizeof(struct hif_hdr),
+			     skb_headlen(skb) + sizeof(struct hif_hdr),
+			     segs, &nr_segs);
+	if (unlikely(rc == -E2BIG)) {
+		/*
+		 * Too many SG segments for the ring. Linearize once and retry
+		 * instead of silently dropping the frame.
+		 */
+		priv->sw_stats.tx_sg_linearized++;
+		if (skb_linearize(skb))
+			goto drop_skb;
+		if (skb_cow_head(skb, sizeof(struct hif_hdr)) < 0)
+			goto drop_skb;
+		hif_lib_prepare_hdr(skb->data, PFE_CL_GEM0, PFE_ETH_TXQ, ctrl);
+		rc = pfe_eth_map_skb(dma_dev, skb,
+				     skb->data - sizeof(struct hif_hdr),
+				     skb_headlen(skb) + sizeof(struct hif_hdr),
+				     segs, &nr_segs);
+	}
+	if (unlikely(rc))
+		goto drop_skb;
+
+	avail = hif_lib_tx_avail(&priv->client);
+	if (unlikely(avail < nr_segs))
+		avail = pfe_eth_poll_tx(priv, HIF_TX_DESC_NT,
+					max_t(unsigned int, PFE_TX_STOP_THRES, nr_segs),
+					true, true);
+	if (unlikely(avail < nr_segs)) {
+		pfe_eth_unmap_segs(dma_dev, segs, nr_segs);
+		priv->sw_stats.tx_busy_retries++;
+		if (netif_queue_stopped(dev))
+			return NETDEV_TX_BUSY;
+		goto drop_skb;
 	}
 
+	rc = hif_lib_xmit_pkt_sg(&priv->client, segs, nr_segs, NULL, 0, skb, dev);
+	if (unlikely(rc)) {
+		pfe_eth_unmap_segs(dma_dev, segs, nr_segs);
+		/* Never return NETDEV_TX_BUSY unless the queue is stopped. */
+		if (rc == -EBUSY && netif_queue_stopped(dev)) {
+			priv->sw_stats.tx_busy_retries++;
+			return NETDEV_TX_BUSY;
+		}
+		goto drop_skb;
+	}
+
+	if (nr_segs > 1) {
+		priv->sw_stats.tx_sg_pkts++;
+		priv->sw_stats.tx_sg_frags += nr_segs - 1;
+	}
+
+	dev_sw_netstats_tx_add(dev, 1, pkt_len);
 	/*
-	 * No external tx_lock here: hif_lib_xmit_pkt() calls hif_xmit_pkt()
-	 * (pfe_hif.c, Stage P5), which already takes hif->tx_lock itself
-	 * (and already calls hif_tx_dma_start() on the success path) --
-	 * wrapping this call in another hif_tx_lock()/hif_tx_unlock() pair
-	 * self-deadlocked on real hardware the first time real traffic (an
-	 * IPv6 MLD report) actually reached this path, since spin_lock_bh()
-	 * isn't reentrant.
-	 *
-	 * No hardware checksum offload wired up (NETIF_F_IP_CSUM isn't a
-	 * declared feature, so skb->ip_summed should never actually be
-	 * CHECKSUM_PARTIAL here) and no queue-full backpressure -- ring is
-	 * 1024 deep (EMAC_TXQ_DEPTH), comfortably more than this baseline's
-	 * DHCP+ping target needs; a full ring just drops, like any driver
-	 * without a stop/wake-queue implementation should, rather than
-	 * returning NETDEV_TX_BUSY with nothing to ever un-stick it.
+	 * Reclaim and unmask TX IRQ when ring space nears stop threshold OR
+	 * when BQL (netdev_sent_queue) stopped the xmit queue.
 	 */
-	if (hif_lib_xmit_pkt(&priv->client, PFE_ETH_TXQ, skb->data, skb->len, ctrl, skb)) {
-		dev_kfree_skb_any(skb);
-		dev->stats.tx_dropped++;
-		return NETDEV_TX_OK;
-	}
-
-	dev->stats.tx_packets++;
-	dev->stats.tx_bytes += skb->len;
-
-	pfe_eth_flush_txq(priv, PFE_ETH_TXQ, PFE_ETH_TX_FREE_MAX);
-
+	if (unlikely(hif_lib_tx_avail(&priv->client) < PFE_TX_STOP_THRES * 2 ||
+		     netif_xmit_stopped(netdev_get_tx_queue(dev, 0))))
+		pfe_eth_poll_tx(priv, PFE_ETH_TX_FREE_MAX,
+				PFE_TX_STOP_THRES, false, true);
 	return NETDEV_TX_OK;
-}
 
-static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb, struct net_device *dev)
-{
-	struct sk_buff *segs, *seg, *next;
-	netdev_features_t features;
-
-	if (likely(!skb_is_gso(skb)))
-		return pfe_eth_send_one(skb, dev);
-
-	/*
-	 * Software GSO: dev->features advertises NETIF_F_TSO/_TSO6 only so
-	 * TCP composes large skbs instead of one per MSS (see the comment
-	 * at the hw_features assignment in pfe_eth_probe_gem()) -- this
-	 * driver has no hardware segmentation wired up, so re-segment here
-	 * into real, individually-submitted packets. Clearing NETIF_F_GSO_MASK
-	 * (but not NETIF_F_SG/_IP_CSUM/_IPV6_CSUM) forces skb_gso_segment()
-	 * to actually split the skb, while still leaving each resulting
-	 * segment's ip_summed as CHECKSUM_PARTIAL so it goes through the
-	 * existing, already-working HIF_CTRL_TX_CHECKSUM offload path below.
-	 */
-	features = dev->features & ~NETIF_F_GSO_MASK;
-	segs = skb_gso_segment(skb, features);
-	if (IS_ERR(segs) || !segs) {
-		dev_kfree_skb_any(skb);
-		dev->stats.tx_dropped++;
-		return NETDEV_TX_OK;
-	}
-	dev_consume_skb_any(skb);
-
-	skb_list_walk_safe(segs, seg, next) {
-		skb_mark_not_on_list(seg);
-		pfe_eth_send_one(seg, dev);
-	}
-
+drop_skb:
+	dev_kfree_skb_any(skb);
+	dev_core_stats_tx_dropped_inc(dev);
 	return NETDEV_TX_OK;
 }
 
 /*
- * 6-bit CRC-free hash over a MAC address, ported unchanged from the
- * vendor's pfe_eth_get_hash(): XOR-folds each 6-bit group of the 48-bit
- * address together. The result selects one bit of the GEMAC's 64-bit
- * hash register (gemac_set_hash()) -- this is the hardware's multicast
- * (and overflow-unicast) address filter, not a general-purpose hash.
+ * Submit a prepared TSO plan. The descriptor count is known up front, so ring
+ * space is checked before anything is handed to the HIF; on failure the plan is
+ * unmapped and the skb dropped, never partially enqueued.
  */
-static int pfe_eth_get_hash(const u8 *addr)
+static netdev_tx_t pfe_eth_submit_tso(struct pfe_eth_priv_s *priv,
+				      struct sk_buff *skb,
+				      unsigned int nr_segs,
+				      unsigned int nr_tso,
+				      unsigned int wire_segs,
+				      struct net_device *dev)
 {
-	u8 temp1, temp2, temp3, temp4, temp5, temp6, temp7, temp8;
+	struct device *dma_dev = priv->pfe->hif.dev;
+	struct pfe_tx_sg_seg *segs = priv->tx_segs;
+	unsigned int avail;
+	int rc;
 
-	temp1 = addr[0] & 0x3F;
-	temp2 = ((addr[0] & 0xC0) >> 6) | ((addr[1] & 0x0F) << 2);
-	temp3 = ((addr[1] & 0xF0) >> 4) | ((addr[2] & 0x03) << 4);
-	temp4 = (addr[2] & 0xFC) >> 2;
-	temp5 = addr[3] & 0x3F;
-	temp6 = ((addr[3] & 0xC0) >> 6) | ((addr[4] & 0x0F) << 2);
-	temp7 = ((addr[4] & 0xF0) >> 4) | ((addr[5] & 0x03) << 4);
-	temp8 = (addr[5] & 0xFC) >> 2;
+	avail = hif_lib_tx_avail(&priv->client);
+	if (unlikely(avail < nr_segs))
+		avail = pfe_eth_poll_tx(priv, HIF_TX_DESC_NT,
+					max_t(unsigned int, PFE_TX_STOP_THRES,
+					      nr_segs), true, true);
+	if (unlikely(avail < nr_segs)) {
+		pfe_eth_unmap_segs(dma_dev, segs, nr_segs);
+		priv->sw_stats.tx_tso_busy++;
+		if (netif_queue_stopped(dev))
+			return NETDEV_TX_BUSY;
+		dev_kfree_skb_any(skb);
+		dev_core_stats_tx_dropped_inc(dev);
+		return NETDEV_TX_OK;
+	}
 
-	return temp1 ^ temp2 ^ temp3 ^ temp4 ^ temp5 ^ temp6 ^ temp7 ^ temp8;
+	rc = hif_lib_xmit_pkt_sg(&priv->client, segs, nr_segs,
+				 priv->tx_tso, nr_tso, skb, dev);
+	if (unlikely(rc)) {
+		pfe_eth_unmap_segs(dma_dev, segs, nr_segs);
+		if (rc == -EBUSY && netif_queue_stopped(dev)) {
+			priv->sw_stats.tx_busy_retries++;
+			return NETDEV_TX_BUSY;
+		}
+		dev_kfree_skb_any(skb);
+		dev_core_stats_tx_dropped_inc(dev);
+		return NETDEV_TX_OK;
+	}
+
+	priv->sw_stats.tx_tso_pkts++;
+	priv->sw_stats.tx_tso_segs += wire_segs;
+	/* One skb became @wire_segs frames on the wire. */
+	dev_sw_netstats_tx_add(dev, wire_segs, skb->len);
+
+	if (unlikely(hif_lib_tx_avail(&priv->client) < PFE_TX_STOP_THRES * 2 ||
+		     netif_xmit_stopped(netdev_get_tx_queue(dev, 0))))
+		pfe_eth_poll_tx(priv, PFE_ETH_TX_FREE_MAX, PFE_TX_STOP_THRES,
+				false, true);
+	return NETDEV_TX_OK;
 }
 
 /*
- * .ndo_set_rx_mode -- ported from the vendor's pfe_eth_set_multi(). Without
- * this, the GEMAC's multicast filter stays in the disabled state
- * pfe_gemac_init() leaves it in at probe time and never gets enabled, no
- * matter what multicast groups the stack joins. IPv6 depends on this far
- * more than IPv4 does: Neighbor Discovery and Router Advertisement are
- * multicast-only (solicited-node ff02::1:ffXX:XXXX / MAC 33:33:ffXX:XXXX,
- * all-nodes ff02::1), so without a working hash filter, neighbor/router
- * resolution over IPv6 depends entirely on stale cache entries or timing
- * luck instead of actually working -- indistinguishable from "IPv6 is
- * flaky" until traced back here.
+ * Segment a GSO skb in software and send the pieces as ordinary frames. Used
+ * for every packet the hardware TSO path cannot express, so enabling TSO never
+ * changes what goes on the wire for those.
+ */
+static netdev_tx_t pfe_eth_send_gso_sw(struct sk_buff *skb,
+				       struct net_device *dev)
+{
+	netdev_features_t features = dev->features & ~(NETIF_F_TSO | NETIF_F_TSO6);
+	struct sk_buff *segs;
+	struct sk_buff *next;
+
+	segs = skb_gso_segment(skb, features);
+	if (unlikely(IS_ERR(segs))) {
+		dev_kfree_skb_any(skb);
+		dev_core_stats_tx_dropped_inc(dev);
+		return NETDEV_TX_OK;
+	}
+	if (!segs)
+		return pfe_eth_send_frame(skb, dev);
+
+	dev_kfree_skb_any(skb);
+	while (segs) {
+		next = segs->next;
+		segs->next = NULL;
+		pfe_eth_send_frame(segs, dev);
+		segs = next;
+	}
+	return NETDEV_TX_OK;
+}
+
+/*
+ * GSO entry point: hardware TSO when the PFE firmware can segment the packet
+ * within the descriptor budget, otherwise software segmentation.
+ */
+static netdev_tx_t pfe_eth_send_gso(struct sk_buff *skb, struct net_device *dev)
+{
+	struct pfe_eth_priv_s *priv = netdev_priv(dev);
+	struct device *dma_dev = priv->pfe->hif.dev;
+	unsigned int nr_segs = 0;
+	unsigned int nr_tso = 0;
+	unsigned int wire_segs = 0;
+	int rc;
+
+	if (likely(skb_is_gso_tcp(skb) && !skb_has_frag_list(skb) &&
+		   pfe_eth_tso_desc_bound(skb) <= PFE_TX_MAX_SG_DESCS)) {
+		rc = pfe_eth_build_tso(dma_dev, skb, priv, &nr_segs, &nr_tso,
+				       &wire_segs);
+		if (likely(!rc))
+			return pfe_eth_submit_tso(priv, skb, nr_segs, nr_tso,
+						  wire_segs, dev);
+		pfe_eth_unmap_segs(dma_dev, priv->tx_segs, nr_segs);
+	}
+
+	priv->sw_stats.tx_tso_sw_fallback++;
+	return pfe_eth_send_gso_sw(skb, dev);
+}
+
+static netdev_tx_t pfe_eth_send_packet(struct sk_buff *skb,
+				       struct net_device *dev)
+{
+	if (unlikely(skb_is_gso(skb)))
+		return pfe_eth_send_gso(skb, dev);
+
+	return pfe_eth_send_frame(skb, dev);
+}
+
+static void pfe_eth_tx_timeout(struct net_device *dev, unsigned int txqueue)
+{
+	struct pfe_eth_priv_s *priv = netdev_priv(dev);
+	struct pfe_hif *hif = &priv->pfe->hif;
+
+	(void)txqueue;
+	priv->sw_stats.tx_timeouts++;
+	netdev_warn(dev, "TX timeout (pending=%u avail=%u send=%u clean=%u)\n",
+		    hif_lib_tx_pending(&priv->client), READ_ONCE(hif->TxAvail),
+		    READ_ONCE(hif->Txtosend), READ_ONCE(hif->Txtoclean));
+	pfe_eth_poll_tx(priv, HIF_TX_DESC_NT, 0, false, false);
+	spin_lock_bh(&hif->tx_lock);
+	hif_tx_dma_start();
+	spin_unlock_bh(&hif->tx_lock);
+	spin_lock_bh(&priv->tx_clean_lock);
+	if (!priv->closing && netif_running(dev)) {
+		__pfe_eth_update_txq_locked(priv, 0, false, false);
+		if (hif_lib_tx_pending(&priv->client))
+			__pfe_eth_set_tx_irq_locked(priv, true);
+	}
+	spin_unlock_bh(&priv->tx_clean_lock);
+}
+
+/*
+ * Cadence GEMAC 64-bit MAC address hash function: XOR-folds the 48-bit
+ * little-endian MAC address into a 6-bit hash bucket index (0..63).
+ */
+static unsigned int pfe_eth_get_hash(const u8 *addr)
+{
+	u64 val = get_unaligned_le32(addr) |
+		  ((u64)get_unaligned_le16(addr + 4) << 32);
+	unsigned int hash = 0;
+	int i;
+
+	for (i = 0; i < 8; i++) {
+		hash ^= val & 0x3f;
+		val >>= 6;
+	}
+	return hash;
+}
+
+static void pfe_eth_hash_add_addr(MAC_ADDR *hash_addr, const u8 *addr)
+{
+	unsigned int bit = pfe_eth_get_hash(addr);
+
+	if (bit < 32)
+		hash_addr->bottom |= BIT(bit);
+	else
+		hash_addr->top |= BIT(bit - 32);
+}
+
+/*
+ * Program EMAC specific-address registers (slots 2..EMAC_SPEC_ADDR_MAX) and
+ * the 64-bit multicast/unicast hash filter from netdev uc/mc address lists.
+ * Slot 1 holds the primary dev->dev_addr.
  */
 static void pfe_eth_set_multi(struct net_device *dev)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 	struct netdev_hw_addr *ha;
-	MAC_ADDR hash_addr;
+	MAC_ADDR hash_addr = { .bottom = 0, .top = 0 };
 	MAC_ADDR spec_addr;
-	int uc_count = 0;
-	int result;
+	MAC_ADDR zero_addr = { .bottom = 0, .top = 0 };
+	unsigned long flags;
+	bool uc_hash_needed = false;
+	int programmed_uc = 0;
+	int slot;
+
+	spin_lock_irqsave(&priv->lock, flags);
 
 	if (dev->flags & IFF_PROMISC)
 		gemac_enable_copy_all(priv->EMAC_baseaddr);
 	else
 		gemac_disable_copy_all(priv->EMAC_baseaddr);
 
-	if (dev->flags & IFF_BROADCAST)
-		gemac_allow_broadcast(priv->EMAC_baseaddr);
-	else
-		gemac_no_broadcast(priv->EMAC_baseaddr);
+	netdev_for_each_uc_addr(ha, dev) {
+		if (programmed_uc < EMAC_SPEC_ADDR_MAX - 1) {
+			spec_addr.bottom = get_unaligned_le32(ha->addr);
+			spec_addr.top = get_unaligned_le16(ha->addr + 4);
+			gemac_set_laddrN(priv->EMAC_baseaddr, &spec_addr,
+					 programmed_uc + 2);
+			programmed_uc++;
+		} else {
+			pfe_eth_hash_add_addr(&hash_addr, ha->addr);
+			uc_hash_needed = true;
+		}
+	}
+
+	for (slot = programmed_uc + 2; slot <= EMAC_SPEC_ADDR_MAX; slot++)
+		gemac_set_laddrN(priv->EMAC_baseaddr, &zero_addr, slot);
 
 	if (dev->flags & IFF_ALLMULTI) {
-		/* Hash-match every multicast address. */
 		hash_addr.bottom = 0xFFFFFFFF;
 		hash_addr.top = 0xFFFFFFFF;
 		gemac_set_hash(priv->EMAC_baseaddr, &hash_addr);
 		gemac_enable_multicast(priv->EMAC_baseaddr);
-
-		netdev_for_each_uc_addr(ha, dev) {
-			if (uc_count >= EMAC_SPEC_ADDR_MAX - 1)
-				break;
-			spec_addr.bottom = get_unaligned_le32(ha->addr);
-			spec_addr.top = get_unaligned_le16(ha->addr + 4);
-			gemac_set_laddrN(priv->EMAC_baseaddr, &spec_addr, uc_count + 2);
-			uc_count++;
-		}
-	} else if (netdev_mc_count(dev) || netdev_uc_count(dev)) {
-		hash_addr.bottom = 0;
-		hash_addr.top = 0;
-
-		netdev_for_each_mc_addr(ha, dev) {
-			result = pfe_eth_get_hash(ha->addr);
-			if (result >= EMAC_HASH_REG_BITS)
-				break;
-			if (result < 32)
-				hash_addr.bottom |= BIT(result);
-			else
-				hash_addr.top |= BIT(result - 32);
-		}
-
-		uc_count = -1;
-		netdev_for_each_uc_addr(ha, dev) {
-			if (++uc_count < EMAC_SPEC_ADDR_MAX - 1) {
-				spec_addr.bottom = get_unaligned_le32(ha->addr);
-				spec_addr.top = get_unaligned_le16(ha->addr + 4);
-				gemac_set_laddrN(priv->EMAC_baseaddr, &spec_addr, uc_count + 2);
-			} else {
-				result = pfe_eth_get_hash(ha->addr);
-				if (result >= EMAC_HASH_REG_BITS)
-					break;
-				if (result < 32)
-					hash_addr.bottom |= BIT(result);
-				else
-					hash_addr.top |= BIT(result - 32);
-			}
-		}
-
+	} else if (netdev_mc_count(dev)) {
+		netdev_for_each_mc_addr(ha, dev)
+			pfe_eth_hash_add_addr(&hash_addr, ha->addr);
 		gemac_set_hash(priv->EMAC_baseaddr, &hash_addr);
-		if (netdev_mc_count(dev))
-			gemac_enable_multicast(priv->EMAC_baseaddr);
-		else
-			gemac_disable_multicast(priv->EMAC_baseaddr);
+		gemac_enable_multicast(priv->EMAC_baseaddr);
 	} else {
+		gemac_set_hash(priv->EMAC_baseaddr, &hash_addr);
 		gemac_disable_multicast(priv->EMAC_baseaddr);
 	}
 
-	if (netdev_uc_count(dev) >= EMAC_SPEC_ADDR_MAX - 1)
+	if (uc_hash_needed)
 		gemac_enable_unicast(priv->EMAC_baseaddr);
 	else
 		gemac_disable_unicast(priv->EMAC_baseaddr);
+
+	spin_unlock_irqrestore(&priv->lock, flags);
+}
+
+static netdev_features_t pfe_eth_features_check(struct sk_buff *skb,
+						struct net_device *dev,
+						netdev_features_t features)
+{
+	(void)dev;
+	return vlan_features_check(skb, features);
 }
 
 static int pfe_eth_set_features(struct net_device *dev, netdev_features_t features)
 {
 	struct pfe_eth_priv_s *priv = netdev_priv(dev);
 
-	if (features & NETIF_F_RXCSUM)
-		gemac_enable_rx_checksum_offload(priv->EMAC_baseaddr);
-	else
-		gemac_disable_rx_checksum_offload(priv->EMAC_baseaddr);
+	if (!netif_running(dev))
+		return 0;
+	pfe_eth_apply_rxcsum_feature(priv, features);
+	return 0;
+}
+
+static int pfe_eth_set_mac_address(struct net_device *dev, void *p)
+{
+	struct pfe_eth_priv_s *priv = netdev_priv(dev);
+	unsigned long flags;
+	MAC_ADDR addr;
+	int rc;
+
+	rc = eth_mac_addr(dev, p);
+	if (rc)
+		return rc;
+	if (netif_running(dev)) {
+		addr.bottom = get_unaligned_le32(dev->dev_addr);
+		addr.top = get_unaligned_le16(dev->dev_addr + 4);
+		spin_lock_irqsave(&priv->lock, flags);
+		gemac_set_laddrN(priv->EMAC_baseaddr, &addr, 1);
+		spin_unlock_irqrestore(&priv->lock, flags);
+		pfe_eth_class_register_port(priv);
+	}
 
 	return 0;
 }
 
 static const struct net_device_ops pfe_netdev_ops = {
 	.ndo_open = pfe_eth_open,
-	.ndo_set_features = pfe_eth_set_features,
 	.ndo_stop = pfe_eth_close,
 	.ndo_start_xmit = pfe_eth_send_packet,
-	.ndo_set_mac_address = eth_mac_addr,
+	.ndo_tx_timeout = pfe_eth_tx_timeout,
+	.ndo_set_mac_address = pfe_eth_set_mac_address,
 	.ndo_validate_addr = eth_validate_addr,
 	.ndo_set_rx_mode = pfe_eth_set_multi,
-	/* SIOCGMIIPHY/SIOCGMIIREG/SIOCSMIIREG -- phy_do_ioctl() dispatches
-	 * to phy_mii_ioctl() when a phydev is attached. Wired up for raw
-	 * MII register access (mii-tool and similar), not otherwise used
-	 * by this driver.
-	 */
+	.ndo_features_check = pfe_eth_features_check,
+	.ndo_set_features = pfe_eth_set_features,
 	.ndo_eth_ioctl = phy_do_ioctl,
 };
 
-/*
- * Without this, `ethtool eth0` (link/speed/duplex/autoneg query) fails
- * outright with "No data available" instead of reporting phydev's real
- * state -- there's no core-kernel fallback for the settings ioctl the
- * way there is for driver-info (which is why `ethtool -i eth0` worked
- * even before this was added). phy_ethtool_get/set_link_ksettings() are
- * the standard phylib-backed helpers used by most mainline drivers with
- * an attached PHY; .get_link falls back to netif_carrier_ok() when
- * there's no phydev.
- */
+static const char pfe_ethtool_stat_names[][ETH_GSTRING_LEN] = {
+	"tx_sg_pkts",
+	"tx_sg_frags",
+	"tx_sg_linearized",
+	"tx_tso_pkts",
+	"tx_tso_segs",
+	"tx_tso_sw_fallback",
+	"tx_tso_busy",
+	"tx_queue_stops",
+	"tx_queue_wakes",
+	"tx_busy_retries",
+	"tx_timeouts",
+	"tx_ring_avail",
+	"hif_tx_avail",
+	"hif_tx_irq_count",
+	"hif_napi_sched",
+	"hif_napi_poll",
+	"hif_napi_packets",
+	"hif_napi_descs",
+	"hif_napi_full_budget",
+	"hif_napi_client_full",
+};
+
+static int pfe_ethtool_get_sset_count(struct net_device *dev, int sset)
+{
+	if (sset != ETH_SS_STATS)
+		return -EOPNOTSUPP;
+
+	return ARRAY_SIZE(pfe_ethtool_stat_names);
+}
+
+static void pfe_ethtool_get_strings(struct net_device *dev, u32 stringset, u8 *data)
+{
+	if (stringset == ETH_SS_STATS)
+		memcpy(data, pfe_ethtool_stat_names,
+		       sizeof(pfe_ethtool_stat_names));
+}
+
+static void pfe_ethtool_get_stats(struct net_device *dev,
+				  struct ethtool_stats *stats, u64 *data)
+{
+	struct pfe_eth_priv_s *priv = netdev_priv(dev);
+	struct pfe_hif *hif = &priv->pfe->hif;
+	int i = 0;
+
+	data[i++] = priv->sw_stats.tx_sg_pkts;
+	data[i++] = priv->sw_stats.tx_sg_frags;
+	data[i++] = priv->sw_stats.tx_sg_linearized;
+	data[i++] = priv->sw_stats.tx_tso_pkts;
+	data[i++] = priv->sw_stats.tx_tso_segs;
+	data[i++] = priv->sw_stats.tx_tso_sw_fallback;
+	data[i++] = priv->sw_stats.tx_tso_busy;
+	data[i++] = priv->sw_stats.tx_queue_stops;
+	data[i++] = priv->sw_stats.tx_queue_wakes;
+	data[i++] = priv->sw_stats.tx_busy_retries;
+	data[i++] = priv->sw_stats.tx_timeouts;
+	data[i++] = hif_lib_tx_avail(&priv->client);
+	data[i++] = READ_ONCE(hif->TxAvail);
+	data[i++] = READ_ONCE(hif->tx_irq_count);
+	data[i++] = hif->napi_counters[NAPI_SCHED_COUNT];
+	data[i++] = hif->napi_counters[NAPI_POLL_COUNT];
+	data[i++] = hif->napi_counters[NAPI_PACKET_COUNT];
+	data[i++] = hif->napi_counters[NAPI_DESC_COUNT];
+	data[i++] = hif->napi_counters[NAPI_FULL_BUDGET_COUNT];
+	data[i++] = hif->napi_counters[NAPI_CLIENT_FULL_COUNT];
+}
+
+static void pfe_eth_get_wol(struct net_device *dev, struct ethtool_wolinfo *wol)
+{
+	memset(wol, 0, sizeof(*wol));
+	if (dev->phydev)
+		phy_ethtool_get_wol(dev->phydev, wol);
+}
+
+static int pfe_eth_set_wol(struct net_device *dev, struct ethtool_wolinfo *wol)
+{
+	int err;
+
+	if (!dev->phydev)
+		return -EOPNOTSUPP;
+
+	err = phy_ethtool_set_wol(dev->phydev, wol);
+	if (!err)
+		device_set_wakeup_enable(&dev->dev, wol->wolopts != 0);
+
+	return err;
+}
+
 static const struct ethtool_ops pfe_ethtool_ops = {
 	.get_link = ethtool_op_get_link,
 	.get_link_ksettings = phy_ethtool_get_link_ksettings,
 	.set_link_ksettings = phy_ethtool_set_link_ksettings,
+	.get_wol = pfe_eth_get_wol,
+	.set_wol = pfe_eth_set_wol,
+	.get_sset_count = pfe_ethtool_get_sset_count,
+	.get_strings = pfe_ethtool_get_strings,
+	.get_ethtool_stats = pfe_ethtool_get_stats,
 };
 
 static void pfe_eth_extphy_clk_release(void *data)
@@ -1057,100 +1545,68 @@ static void pfe_eth_extphy_clk_release(void *data)
 	clk_put(clk);
 }
 
-/*
- * This board's barebox has no per-unit DT (its DTB is compiled into this
- * kernel image, not read from flash/OTP), so the real, per-unit hardware
- * MAC address(es) reach Linux the same way they did under the 3.2.26
- * vendor kernel's legacy ATAG boot path: a "mac_addr=" kernel command
- * line parameter (comma-separated, up to one per GEM), set by barebox's
- * boot script. The vendor kernel consumed this via its own __setup()
- * handler in arch/arm/mach-comcerto/comcerto-2000.c
- * (mac_addr_setup()/mac_addr_init()); this is the DT-based port's
- * equivalent, feeding pfe_eth_probe_gem() below instead of platform
- * data. Confirmed present on this board's real boot log: "commandline:
- * ... mac_addr=00:90:A9:D0:AA:4F ...", and confirmed NOT consumed
- * anywhere before this -- the kernel logs it under "Unknown kernel
- * command line parameters" and passes it through to userspace, meaning
- * every GEM fell back to eth_hw_addr_random() below. That's not just
- * cosmetic: a random MAC on this netdev never matches the CLASS PE
- * firmware's actual traffic (see pfe_eth_class_register_port()'s
- * comment -- the firmware needs to know this port's real MAC to
- * forward anything to the host at all), so this alone can fully
- * account for real inbound traffic never reaching the host on a board
- * that boots this way, independent of anything else.
- */
-static u8 pfe_boot_mac_addr[3][ETH_ALEN];
-static bool pfe_boot_mac_addr_valid[3];
+static u8 pfe_boot_mac0[ETH_ALEN];
+static bool pfe_boot_mac0_valid;
 
+static char pfe_boot_mac_param[64];
+module_param_string(mac_addr, pfe_boot_mac_param, sizeof(pfe_boot_mac_param), 0444);
+MODULE_PARM_DESC(mac_addr, "Initial MAC address for GEM0");
+
+static void pfe_parse_mac_str(const char *str)
+{
+	pfe_boot_mac0_valid = false;
+	if (!str || !*str)
+		return;
+	if (mac_pton(str, pfe_boot_mac0) && is_valid_ether_addr(pfe_boot_mac0))
+		pfe_boot_mac0_valid = true;
+}
+
+#ifndef MODULE
 static int __init pfe_mac_addr_setup(char *str)
 {
-	char *tok;
-	int id;
-
-	for (id = 0; id < 3 && str && *str; id++) {
-		tok = strsep(&str, ",");
-		if (*tok && mac_pton(tok, pfe_boot_mac_addr[id]))
-			pfe_boot_mac_addr_valid[id] = true;
-	}
-
+	pfe_parse_mac_str(str);
 	return 1;
 }
 __setup("mac_addr=", pfe_mac_addr_setup);
+#endif
 
-static int pfe_eth_probe_gem(struct pfe *pfe, struct device_node *np)
+static void pfe_init_boot_mac(void)
+{
+	/*
+	 * Built-in: the __setup() hook above handles mac_addr= on the kernel
+	 * command line. As a module there is no such hook and
+	 * saved_command_line is not exported to modules, so the address must
+	 * be passed as a module parameter:
+	 *   modprobe fsl_ls1024a_pfe mac_addr=xx:xx:xx:xx:xx:xx
+	 */
+	if (pfe_boot_mac_param[0])
+		pfe_parse_mac_str(pfe_boot_mac_param);
+}
+
+static struct device_node *pfe_find_gem0_node(struct device_node *pfe_np)
+{
+	struct device_node *np;
+
+	for_each_available_child_of_node(pfe_np, np) {
+		u32 id = 0;
+
+		if (!of_device_is_compatible(np, "fsl,ls1024a-pfe-gem"))
+			continue;
+		if (!of_property_read_u32(np, "reg", &id) && id == PFE_GEM0_ID)
+			return np;
+	}
+
+	return NULL;
+}
+
+static int pfe_eth_probe_gem0(struct pfe *pfe, struct device_node *np)
 {
 	struct pfe_eth_priv_s *priv;
 	struct net_device *dev;
-	struct clk *extphy_clk;
-	u32 id;
 	int rc;
 
-	if (of_property_read_u32(np, "reg", &id) || id > 2) {
-		dev_err(pfe->dev, "%pOF: missing/invalid reg property\n", np);
-		return -EINVAL;
-	}
-
-	/*
-	 * Each GEM has its own "extphy" reference clock line
-	 * (LS1024A_CLK_EXTPHY0/1/2 in clk-ls1024a.c) distinct from the pfe
-	 * node's shared "gemtx" -- confirmed on real hardware to be required
-	 * for this GEM's PHY management (MDIO) to keep working at all. Without
-	 * it, MDIO reads/writes still complete (the bus protocol handshake
-	 * itself doesn't need it) but every read past the first ~1-2s of
-	 * boot silently returns the last successfully-read value instead of
-	 * the register actually requested, regardless of which PHY/register
-	 * is addressed -- traced to the kernel's own "clk: Disabling unused
-	 * clocks" late boot step physically gating this line off, since
-	 * nothing had ever requested it before. gem0 isn't its own struct
-	 * device (no of_platform_populate() for pfe's child nodes), so
-	 * of_clk_get_by_name() rather than devm_clk_get() -- cleanup is tied
-	 * to the parent pfe device's lifetime via devm_add_action_or_reset()
-	 * instead, since nothing currently unbinds a single GEM's node
-	 * independently of the whole pfe device.
-	 */
-	extphy_clk = of_clk_get_by_name(np, "extphy");
-	if (IS_ERR(extphy_clk)) {
-		dev_warn(pfe->dev, "%pOF: no extphy clock (rc=%ld) -- MDIO may stop working after boot\n",
-			 np, PTR_ERR(extphy_clk));
-	} else {
-		rc = clk_prepare_enable(extphy_clk);
-		if (rc) {
-			dev_warn(pfe->dev, "%pOF: failed to enable extphy clock: %d\n", np, rc);
-			clk_put(extphy_clk);
-		} else {
-			rc = devm_add_action_or_reset(pfe->dev, pfe_eth_extphy_clk_release, extphy_clk);
-			if (rc) {
-				clk_disable_unprepare(extphy_clk);
-				clk_put(extphy_clk);
-				return rc;
-			}
-		}
-	}
-
-	if (pfe_gem_netdevs[id]) {
-		dev_err(pfe->dev, "%pOF: gem%u already registered\n", np, id);
+	if (pfe_gem0_netdev)
 		return -EEXIST;
-	}
 
 	dev = alloc_etherdev(sizeof(*priv));
 	if (!dev)
@@ -1159,83 +1615,59 @@ static int pfe_eth_probe_gem(struct pfe *pfe, struct device_node *np)
 	SET_NETDEV_DEV(dev, pfe->dev);
 	dev->netdev_ops = &pfe_netdev_ops;
 	dev->ethtool_ops = &pfe_ethtool_ops;
-	/* hif_lib_xmit_pkt() writes struct hif_hdr in place just before
-	 * skb->data -- ask the stack to reserve room for it up front so
-	 * pfe_eth_send_packet()'s pskb_expand_head() fallback is only ever
-	 * needed for an skb that came from somewhere unusual.
-	 */
+	dev->watchdog_timeo = 5 * HZ;
+	dev->min_mtu = ETH_MIN_MTU;
+	dev->max_mtu = ETH_DATA_LEN;
 	dev->needed_headroom = sizeof(struct hif_hdr);
+	dev->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
+	dev->priv_flags |= IFF_UNICAST_FLT;
 
-	/* Rx/Tx checksum offload is done by the GEMAC + class PE (same
-	 * firmware the vendor driver uses, which advertises the same bits);
-	 * GRO is pure software on top of the HIF NAPI poll.
-	 *
-	 * TSO/TSO6 here is software GSO, not firmware-assisted segmentation:
-	 * the HIF wire protocol does define a hardware TSO submission path
-	 * (struct hif_tso_hdr, HIF_CTRL_TX_TSO/_TSO6/_TSO_END in pfe_hif.h),
-	 * but its exact field semantics (byte order and units of ip_off/
-	 * ip_id/ip_len/tcp_off/tcp_seq) aren't confirmed anywhere accessible
-	 * right now, and guessing wrong there risks silently corrupting TCP
-	 * streams -- not an acceptable trade for a performance optimization.
-	 * Advertising TSO/SG here still gives a real, safe win: it lets TCP
-	 * compose large (up to 64K) skbs instead of one skb per MSS, which
-	 * pfe_eth_send_packet() below then re-segments in software with
-	 * skb_gso_segment() before handing each real packet to the existing,
-	 * already-verified single-descriptor path. Revive the hardware
-	 * path (struct hif_tso_hdr) once that firmware protocol is
-	 * actually confirmed.
-	 */
 	dev->hw_features = NETIF_F_RXCSUM | NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
-			    NETIF_F_SG | NETIF_F_TSO | NETIF_F_TSO6;
+			   NETIF_F_SG | NETIF_F_TSO | NETIF_F_TSO6;
 	dev->features |= dev->hw_features | NETIF_F_GRO;
+	dev->vlan_features = NETIF_F_SG | NETIF_F_TSO | NETIF_F_TSO6;
 
 	priv = netdev_priv(dev);
 	priv->pfe = pfe;
 	priv->dev = dev;
-	priv->id = id;
-	priv->of_node = np;
-	priv->mii_bus = pfe_mii_bus;
+	priv->of_node = of_node_get(np);
+	priv->closing = true;
 	spin_lock_init(&priv->lock);
+	spin_lock_init(&priv->tx_clean_lock);
 
-	switch (id) {
-	case 0:
-		priv->EMAC_baseaddr = EMAC1_BASE_ADDR;
-		priv->GPI_baseaddr = EGPI1_BASE_ADDR;
-		break;
-	case 1:
-		priv->EMAC_baseaddr = EMAC2_BASE_ADDR;
-		priv->GPI_baseaddr = EGPI2_BASE_ADDR;
-		break;
-	case 2:
-		priv->EMAC_baseaddr = EMAC3_BASE_ADDR;
-		priv->GPI_baseaddr = EGPI3_BASE_ADDR;
-		break;
-	}
-
-	priv->low_tmuQ = HIF_GEMAC_TMUQ_BASE + id * 2;
-	priv->high_tmuQ = priv->low_tmuQ + 1;
+	priv->low_tmuQ = HIF_GEMAC_TMUQ_BASE;
+	priv->high_tmuQ = HIF_GEMAC_TMUQ_BASE + 1;
+	priv->EMAC_baseaddr = EMAC1_BASE_ADDR;
+	priv->GPI_baseaddr = EGPI1_BASE_ADDR;
 
 	if (of_get_phy_mode(np, &priv->phy_mode))
 		priv->phy_mode = PHY_INTERFACE_MODE_MII;
 
-	if (of_get_ethdev_address(np, dev)) {
-		if (pfe_boot_mac_addr_valid[id])
-			eth_hw_addr_set(dev, pfe_boot_mac_addr[id]);
-		else
-			eth_hw_addr_random(dev);
-	}
+	/*
+	 * MAC address resolution: mac_addr= (module parameter / boot argument)
+	 * if present, otherwise a random locally-administered address -- same
+	 * behaviour as the original 6.18 driver.
+	 */
+	if (pfe_boot_mac0_valid)
+		eth_hw_addr_set(dev, pfe_boot_mac0);
+	else
+		eth_hw_addr_random(dev);
 
+	/*
+	 * Bound what the stack may hand us: the PFE firmware segments per
+	 * hif_tso_hdr, and the descriptor plan must fit PFE_TX_MAX_SG_DESCS.
+	 */
+	netif_set_tso_max_size(dev, PFE_TSO_MAX_SIZE);
+	netif_set_tso_max_segs(dev, PFE_TSO_MAX_SEGS);
+
+	pfe_gem0_netdev = dev;
 	rc = register_netdev(dev);
 	if (rc) {
-		dev_err(pfe->dev, "register_netdev() failed for gem%u: %d\n", id, rc);
+		pfe_gem0_netdev = NULL;
+		of_node_put(priv->of_node);
 		free_netdev(dev);
 		return rc;
 	}
-
-	dev_info(pfe->dev, "gem%u registered as %s (phy-mode %s)\n",
-		 id, dev->name, phy_modes(priv->phy_mode));
-
-	pfe_gem_netdevs[id] = dev;
 
 	return 0;
 }
@@ -1243,47 +1675,55 @@ static int pfe_eth_probe_gem(struct pfe *pfe, struct device_node *np)
 int pfe_eth_init(struct pfe *pfe)
 {
 	struct device_node *pfe_np = pfe->dev->of_node;
-	struct device_node *mdio_np;
-	struct device_node *np;
+	struct device_node *gem0_np;
+	struct clk *extphy_clk;
 	int rc;
 
-	/*
-	 * Enabled for the platform device's whole lifetime, not scoped to
-	 * .ndo_open/.ndo_stop like the vendor driver's own clk_enable()/
-	 * clk_disable() calls in pfe_eth_open()/pfe_eth_close() -- a plain
-	 * devm_clk_get() here left the clock unprepared/disabled between
-	 * probe (~1.2s) and the first .ndo_open() (~10s, whenever ifup
-	 * actually runs), and the kernel's own late_initcall "clk: Disabling
-	 * unused clocks" (~2.2s) physically gates off exactly this kind of
-	 * still-unused clock in that window. Confirmed on real hardware:
-	 * every MDIO transaction after that gate-then-open cycle returned
-	 * the same stuck stale value regardless of which register was
-	 * requested, as if the GEMAC's MDIO management sub-block never
-	 * recovered from losing (and later regaining) its clock mid-boot.
-	 */
+	pfe_init_boot_mac();
+
 	pfe->clk_gem_tx = devm_clk_get_enabled(pfe->dev, "gemtx");
 	if (IS_ERR(pfe->clk_gem_tx))
 		return dev_err_probe(pfe->dev, PTR_ERR(pfe->clk_gem_tx),
-				      "failed to get/enable gemtx clock\n");
+				     "failed to get/enable gemtx clock\n");
 
-	mdio_np = of_get_child_by_name(pfe_np, "mdio");
-	if (!mdio_np) {
-		dev_info(pfe->dev, "no mdio child node -- skipping ethernet bring-up\n");
-		return 0;
+	gem0_np = pfe_find_gem0_node(pfe_np);
+	if (!gem0_np)
+		return -ENODEV;
+
+	/*
+	 * Enable GEM0 extphy clock before registering MDIO so external PHYs
+	 * have a stable reference clock during MDIO PHY ID probing.
+	 */
+	extphy_clk = of_clk_get_by_name(gem0_np, "extphy");
+	if (!IS_ERR(extphy_clk)) {
+		rc = clk_prepare_enable(extphy_clk);
+		if (rc) {
+			clk_put(extphy_clk);
+			of_node_put(gem0_np);
+			return rc;
+		}
+		rc = devm_add_action_or_reset(pfe->dev, pfe_eth_extphy_clk_release,
+					      extphy_clk);
+		if (rc) {
+			of_node_put(gem0_np);
+			return rc;
+		}
+	} else if (PTR_ERR(extphy_clk) == -EPROBE_DEFER) {
+		of_node_put(gem0_np);
+		return -EPROBE_DEFER;
 	}
 
-	rc = pfe_eth_mdio_init(pfe, mdio_np);
-	of_node_put(mdio_np);
-	if (rc)
+	rc = pfe_eth_mdio_init(pfe, pfe_np);
+	if (rc) {
+		of_node_put(gem0_np);
 		return rc;
+	}
 
-	for_each_available_child_of_node(pfe_np, np) {
-		if (!of_device_is_compatible(np, "fsl,ls1024a-pfe-gem"))
-			continue;
-
-		rc = pfe_eth_probe_gem(pfe, np);
-		if (rc)
-			dev_err(pfe->dev, "failed to probe %pOF: %d\n", np, rc);
+	rc = pfe_eth_probe_gem0(pfe, gem0_np);
+	of_node_put(gem0_np);
+	if (rc) {
+		pfe_eth_mdio_exit();
+		return rc;
 	}
 
 	return 0;
@@ -1291,15 +1731,18 @@ int pfe_eth_init(struct pfe *pfe)
 
 void pfe_eth_exit(struct pfe *pfe)
 {
-	int i;
+	struct net_device *dev = pfe_gem0_netdev;
+	struct pfe_eth_priv_s *priv;
+	struct device_node *of_node;
 
-	for (i = 0; i < 3; i++) {
-		if (!pfe_gem_netdevs[i])
-			continue;
-
-		unregister_netdev(pfe_gem_netdevs[i]);
-		free_netdev(pfe_gem_netdevs[i]);
-		pfe_gem_netdevs[i] = NULL;
+	(void)pfe;
+	if (dev) {
+		priv = netdev_priv(dev);
+		of_node = priv->of_node;
+		unregister_netdev(dev);
+		free_netdev(dev);
+		of_node_put(of_node);
+		pfe_gem0_netdev = NULL;
 	}
 
 	pfe_eth_mdio_exit();
