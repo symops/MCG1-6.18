@@ -313,27 +313,28 @@ static void pfe_platform_remove(struct platform_device *pdev)
 }
 
 /*
- * The PFE microcode keeps running, and keeps its 12 MiB DDR region mapped,
- * until its reset lines are asserted.  This board's reboot path is a single
- * soft-reset bit (syscon-reboot on CLKCORE DEVICE_RST_CNTRL bit 0), which does
- * not touch DDR or the PFE blocks -- so without this hook the bootloader
- * inherits a live DMA engine writing into memory it is about to re-initialise.
- * A cold boot hides the problem because power-on resets everything.
+ * Reboot handling -- second attempt, after the first one made things worse.
  *
- * Confirmed on hardware: rebooting with the driver still bound hangs the board,
- * while unbinding it first -- which runs exactly this teardown -- reboots
- * cleanly.  Hence .shutdown reuses the .remove sequence rather than doing a
- * partial stop.
+ * Attempt 1 ran the full remove sequence here, ending in
+ * reset_control_assert() on rst_core and rst_axi.  On this SoC both of those
+ * are level-triggered (see the non-self-deasserting ids in
+ * drivers/reset/reset-ls1024a.c), while the reboot path is a self-deasserting
+ * pulse (syscon-reboot, DEVICE_RST_CNTRL bit 0).  The pulse does not clear the
+ * held reset lines, so the bootloader starts with part of the PFE/AXI fabric
+ * parked in reset.  Symptom on hardware: the board does restart, but the
+/*
+ * No .shutdown hook.  Third attempt, and the one that matches the stock image.
+ *
+ * Attempt 1 ran the full remove sequence (ending in level-held reset asserts),
+ * attempt 2 only stopped the BMUs.  Both still left the board resetting without
+ * bringing the kernel up -- and the last test showed it fails even on a reboot
+ * from idle, so it was never about traffic or DMA in flight.
+ *
+ * The stock driver has no .shutdown at all and reboots fine on this board, so
+ * doing nothing here is the only variant with a positive control behind it.
+ * Whatever the PFE is left doing when the soft reset pulse arrives, the hardware
+ * evidently copes with it -- while our attempts to be tidy did not.
  */
-static void pfe_platform_shutdown(struct platform_device *pdev)
-{
-	struct pfe *pfe = platform_get_drvdata(pdev);
-
-	if (!pfe)
-		return;
-
-	pfe_platform_teardown(pfe);
-}
 
 static const struct of_device_id pfe_platform_of_match[] = {
 	{ .compatible = "fsl,ls1024a-pfe" },
@@ -344,7 +345,6 @@ MODULE_DEVICE_TABLE(of, pfe_platform_of_match);
 static struct platform_driver pfe_platform_driver = {
 	.probe = pfe_platform_probe,
 	.remove = pfe_platform_remove,
-	.shutdown = pfe_platform_shutdown,
 	.driver = {
 		.name = "fsl-ls1024a-pfe",
 		.of_match_table = pfe_platform_of_match,
