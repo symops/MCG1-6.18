@@ -6,11 +6,12 @@
  * (slot 15 kept free as ring sentinel).  The engine reads the request
  * scatterlist and writes straight back into it.
  *
- * The final 64 bytes of every command are recomputed on the CPU after
- * dma_unmap: this silicon corrupts the last 8-24 bytes of a DMA write burst
- * under memory-bus contention, and the measured window fits inside 64 bytes
- * (four AES blocks).  The source tail is copied out before the command, so
- * in-place buffers work as well.
+ * The first and the last 64 bytes of every command are recomputed on the CPU
+ * after dma_unmap: this silicon can lose or scramble a few bytes at either
+ * end of a DMA burst under memory-bus contention.  Observed so far: the last
+ * 8-24 bytes and the first 8-16 bytes.  A 64-byte window (four AES blocks)
+ * covers both with margin.  The source bytes of both windows are copied out
+ * before the command, so in-place buffers work as well.
  *
  * The CTR counter is only 16 bits wide in hardware, so a chunk never crosses
  * that boundary; the remainder and short requests are finished in software.
@@ -86,6 +87,7 @@
 #define SPA_STATUS_SECURITY_ERROR	4
 #define SPA_STATUS_RES_CODE_OFFSET	24
 #define SPA_STATUS_RES_CODE_MASK	(0x7U << SPA_STATUS_RES_CODE_OFFSET)
+#define SPA_STATUS_SW_ID_MASK		0xffU
 
 /* IRQ control/status bits */
 #define SPA_IRQ_EN_STAT_EN		BIT(4)
@@ -135,15 +137,19 @@
 #define SPACC_MIN_TAIL_HW_BYTES		2048
 
 /*
- * Erratum window: the last 8-24 bytes of a write burst can be corrupted under
- * memory contention.  Four AES blocks cover the observed maximum with margin,
- * and the CPU recomputes exactly these bytes after dma_unmap().
+ * Erratum window: a DMA burst can lose or scramble its first 8-16 and its
+ * last 8-24 bytes under memory contention.  Four AES blocks cover both with
+ * margin, and the CPU recomputes exactly these bytes after dma_unmap().
  */
-#define SPACC_TAIL_FIX_BYTES		64
+#define SPACC_FIX_WINDOW		64
+#define SPACC_HEAD_FIX_BYTES		SPACC_FIX_WINDOW
+#define SPACC_TAIL_FIX_BYTES		SPACC_FIX_WINDOW
 
 static_assert(SPACC_CACHE_LINE_SIZE > 0 &&
 	      (SPACC_CACHE_LINE_SIZE & (SPACC_CACHE_LINE_SIZE - 1)) == 0);
-static_assert(SPACC_TAIL_FIX_BYTES % AES_BLOCK_SIZE == 0);
+static_assert(SPACC_FIX_WINDOW % AES_BLOCK_SIZE == 0);
+static_assert(SPACC_HEAD_FIX_BYTES <= SPACC_FIX_WINDOW);
+static_assert(SPACC_TAIL_FIX_BYTES <= SPACC_FIX_WINDOW);
 static_assert(SPACC_MAX_SG_ENTS + 1 <= SPACC_MAX_DDT_ENTS);
 static_assert(SPACC_CIPHER_IV_OFFSET + AES_BLOCK_SIZE <= SPACC_CIPHER_PG_SZ);
 static_assert(SPACC_CRYPTO_BASE_OFFSET + SPACC_REG_CIPH_KEY_BASE +
@@ -178,6 +184,7 @@ struct spacc_hw_slot {
 	unsigned int src_nents;
 	unsigned int dst_nents;
 	unsigned int len;
+	unsigned int head_len;
 	unsigned int tail_len;
 	bool in_place;
 	bool mapped;
@@ -188,6 +195,8 @@ struct spacc_hw_slot {
 	unsigned long last_key_gen;
 	unsigned int last_keylen;
 
+	u8 head_src[SPACC_HEAD_FIX_BYTES] __aligned(4);
+	u8 head_iv[AES_BLOCK_SIZE] __aligned(4);
 	u8 tail_src[SPACC_TAIL_FIX_BYTES] __aligned(4);
 	u8 tail_iv[AES_BLOCK_SIZE] __aligned(4);
 };
@@ -517,7 +526,7 @@ static irqreturn_t spacc_irq_handler(int irq, void *dev_id)
 {
 	struct spacc_hw *hw = dev_id;
 	unsigned long flags;
-	u32 stat, cstat, status, code;
+	u32 stat, cstat, status, code, sw_id;
 	bool completed_any = false;
 
 	spin_lock_irqsave(&hw->hw_lock, flags);
@@ -540,6 +549,20 @@ static irqreturn_t spacc_irq_handler(int irq, void *dev_id)
 
 		writel(~0U, hw->crypto_regs + SPACC_REG_STAT_POP);
 		status = readl(hw->crypto_regs + SPACC_REG_STATUS);
+		sw_id = status & SPA_STATUS_SW_ID_MASK;
+		if (unlikely(sw_id != hw->complete_idx)) {
+			dev_err_ratelimited(hw->dev,
+					    "SPACC: status SW_ID mismatch (got %u, expected %u, STATUS=0x%08x)\n",
+					    sw_id, hw->complete_idx, status);
+			writel(0, hw->pdu_regs + SPACC_REG_IRQ_EN);
+			WRITE_ONCE(hw->force_reset, true);
+			if (!READ_ONCE(hw->shutting_down)) {
+				hw->watchdog_armed = true;
+				mod_delayed_work(hw->wq, &hw->watchdog, 0);
+			}
+			break;
+		}
+
 		code = (status & SPA_STATUS_RES_CODE_MASK) >>
 		       SPA_STATUS_RES_CODE_OFFSET;
 		if (code != SPA_STATUS_OK)
@@ -568,9 +591,13 @@ static void spacc_unmap_slot(struct spacc_hw *hw, struct spacc_hw_slot *slot)
 		return;
 
 	if (slot->in_place) {
+		dma_sync_sg_for_cpu(hw->dev, slot->src_sgl, slot->src_nents,
+				    DMA_BIDIRECTIONAL);
 		dma_unmap_sg(hw->dev, slot->src_sgl, slot->src_nents,
 			     DMA_BIDIRECTIONAL);
 	} else {
+		dma_sync_sg_for_cpu(hw->dev, slot->dst_sgl, slot->dst_nents,
+				    DMA_FROM_DEVICE);
 		dma_unmap_sg(hw->dev, slot->src_sgl, slot->src_nents,
 			     DMA_TO_DEVICE);
 		dma_unmap_sg(hw->dev, slot->dst_sgl, slot->dst_nents,
@@ -581,65 +608,80 @@ static void spacc_unmap_slot(struct spacc_hw *hw, struct spacc_hw_slot *slot)
 
 static void spacc_clear_slot_secrets(struct spacc_hw_slot *slot)
 {
+	memzero_explicit(slot->head_src, sizeof(slot->head_src));
+	memzero_explicit(slot->head_iv, sizeof(slot->head_iv));
 	memzero_explicit(slot->tail_src, sizeof(slot->tail_src));
 	memzero_explicit(slot->tail_iv, sizeof(slot->tail_iv));
+	slot->head_len = 0;
 	slot->tail_len = 0;
 }
 
 /*
- * Fast direct-AES CTR fixup for the command tail without allocating a
- * sync_skcipher request or walking the Crypto API dispatch layer.
+ * Recompute one boundary window of a completed command on the CPU.
+ *
+ * The engine can lose or scramble the first and the last bytes of a DMA
+ * burst; both windows are copied out before the command is issued, so
+ * in-place buffers are covered as well.  'offset' is the window position
+ * inside the chunk and 'iv' is the CTR counter of its first byte.
  */
-static void spacc_fix_tail_direct_aes(const struct crypto_aes_ctx *aes_ctx,
-				      const u8 *src_buf,
-				      struct scatterlist *dst_base,
-				      unsigned int dst_offset,
-				      unsigned int tail_len,
-				      const u8 *start_iv)
+static void spacc_fix_region(const struct spacc_ctx *ctx,
+			     struct spacc_hw_slot *slot,
+			     const u8 *src, unsigned int offset,
+			     unsigned int len, const u8 *iv)
 {
+	struct scatterlist *dst_base;
 	u8 ctr[AES_BLOCK_SIZE] __aligned(4);
 	u8 stream[AES_BLOCK_SIZE] __aligned(4);
-	u8 out_buf[SPACC_TAIL_FIX_BYTES] __aligned(4);
+	u8 out[SPACC_FIX_WINDOW] __aligned(4);
 	unsigned int pos = 0;
 
-	memcpy(ctr, start_iv, AES_BLOCK_SIZE);
+	if (!len)
+		return;
 
-	while (pos < tail_len) {
+	dst_base = slot->in_place ? slot->src_sgl : slot->dst_sgl;
+	memcpy(ctr, iv, AES_BLOCK_SIZE);
+
+	while (pos < len) {
 		unsigned int step = min_t(unsigned int, AES_BLOCK_SIZE,
-					  tail_len - pos);
+					  len - pos);
 		unsigned int i;
 
-		aes_encrypt(aes_ctx, stream, ctr);
+		aes_encrypt(&ctx->aes_ctx, stream, ctr);
 		for (i = 0; i < step; i++)
-			out_buf[pos + i] = src_buf[pos + i] ^ stream[i];
+			out[pos + i] = src[pos + i] ^ stream[i];
 
 		pos += step;
 		spacc_ctr_advance_blocks(ctr, 1);
 	}
 
-	scatterwalk_map_and_copy(out_buf, dst_base, dst_offset, tail_len, 1);
+	scatterwalk_map_and_copy(out, dst_base, offset, len, 1);
 
 	memzero_explicit(ctr, sizeof(ctr));
 	memzero_explicit(stream, sizeof(stream));
-	memzero_explicit(out_buf, sizeof(out_buf));
+	memzero_explicit(out, sizeof(out));
 }
 
 /*
- * Recompute the command tail on the CPU.  The engine's last write burst may
- * have lost or scrambled 8-24 bytes; the source bytes were saved before the
- * command, so this works for in-place buffers too.
+ * Guard the leading bytes of the destination chunk against PL310 /
+ * non-coherent DMA startup zeroing under load.
  */
-static void spacc_fix_tail(struct spacc_ctx *ctx, struct spacc_hw_slot *slot)
+static void spacc_fix_head(const struct spacc_ctx *ctx,
+			   struct spacc_hw_slot *slot)
 {
-	struct scatterlist *dst_base;
+	spacc_fix_region(ctx, slot, slot->head_src, 0, slot->head_len,
+			 slot->head_iv);
+}
 
-	if (!slot->tail_len)
-		return;
-
-	dst_base = slot->in_place ? slot->src_sgl : slot->dst_sgl;
-	spacc_fix_tail_direct_aes(&ctx->aes_ctx, slot->tail_src, dst_base,
-				  slot->len - slot->tail_len, slot->tail_len,
-				  slot->tail_iv);
+/*
+ * Recompute the trailing window: the engine's last write burst is the one
+ * that was seen failing first.
+ */
+static void spacc_fix_tail(const struct spacc_ctx *ctx,
+			   struct spacc_hw_slot *slot)
+{
+	spacc_fix_region(ctx, slot, slot->tail_src,
+			 slot->len - slot->tail_len, slot->tail_len,
+			 slot->tail_iv);
 }
 
 static void spacc_finish_request(struct skcipher_request *req, int err)
@@ -676,8 +718,10 @@ static void spacc_reap_completed(struct spacc_hw *hw)
 		if (slot_err && !rctx->err)
 			rctx->err = slot_err;
 
-		if (!rctx->err)
+		if (!rctx->err) {
+			spacc_fix_head(ctx, slot);
 			spacc_fix_tail(ctx, slot);
+		}
 
 		spacc_clear_slot_secrets(slot);
 
@@ -736,7 +780,8 @@ static bool spacc_submit_next_chunk(struct spacc_hw *hw,
 
 	if (unlikely(READ_ONCE(hw->shutting_down) ||
 		     READ_ONCE(hw->hw_dead) ||
-		     READ_ONCE(hw->resetting)))
+		     READ_ONCE(hw->resetting) ||
+		     READ_ONCE(hw->force_reset)))
 		return false;
 
 	chunk = min_t(unsigned int, left, SPACC_MAX_CHUNK_BYTES);
@@ -819,6 +864,12 @@ static bool spacc_submit_next_chunk(struct spacc_hw *hw,
 	slot->in_place = in_place;
 	slot->mapped = true;
 
+	/* Save leading bytes and IV before DMA starts. */
+	slot->head_len = min_t(unsigned int, SPACC_HEAD_FIX_BYTES, chunk);
+	scatterwalk_map_and_copy(slot->head_src, slot->src_sgl,
+				 0, slot->head_len, 0);
+	memcpy(slot->head_iv, rctx->iv, AES_BLOCK_SIZE);
+
 	/* Save what the tail fix will need before the engine overwrites it. */
 	slot->tail_len = min_t(unsigned int, SPACC_TAIL_FIX_BYTES, chunk);
 	scatterwalk_map_and_copy(slot->tail_src, slot->src_sgl,
@@ -837,7 +888,7 @@ static bool spacc_submit_next_chunk(struct spacc_hw *hw,
 	       SPA_CTRL_ENCRYPT | (slot_idx << SPA_CTRL_CTX_IDX);
 
 	spin_lock_irqsave(&hw->hw_lock, flags);
-	if (hw->shutting_down || hw->resetting || hw->hw_dead) {
+	if (hw->shutting_down || hw->resetting || hw->force_reset || hw->hw_dead) {
 		spin_unlock_irqrestore(&hw->hw_lock, flags);
 		spacc_unmap_slot(hw, slot);
 		spacc_clear_slot_secrets(slot);
@@ -849,7 +900,7 @@ static bool spacc_submit_next_chunk(struct spacc_hw *hw,
 		bool need_reset = (hw->hw_inflight == 0);
 
 		if (need_reset) {
-			hw->force_reset = true;
+			WRITE_ONCE(hw->force_reset, true);
 			hw->watchdog_armed = true;
 		}
 		spin_unlock_irqrestore(&hw->hw_lock, flags);
@@ -893,6 +944,8 @@ static bool spacc_submit_next_chunk(struct spacc_hw *hw,
 		       hw->crypto_regs + SPACC_REG_DST_PTR);
 	writel_relaxed(chunk, hw->crypto_regs + SPACC_REG_PROC_LEN);
 	writel_relaxed(slot_idx, hw->crypto_regs + SPACC_REG_SW_ID);
+	/* Ensure PL310 L2 cache maintenance and DDT writes complete before DMA starts */
+	wmb();
 	writel(ctrl, hw->crypto_regs + SPACC_REG_CTRL);
 
 	hw->head = (hw->head + 1) % SPACC_RING_SIZE;
@@ -1085,7 +1138,7 @@ static void spacc_watchdog_fn(struct work_struct *work)
 		return;
 	}
 
-	hw->force_reset = false;
+	WRITE_ONCE(hw->force_reset, false);
 	hw->resetting = true;
 	writel(0, hw->pdu_regs + SPACC_REG_IRQ_EN);
 	(void)readl(hw->pdu_regs + SPACC_REG_IRQ_EN);
