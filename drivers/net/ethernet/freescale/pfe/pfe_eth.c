@@ -40,6 +40,7 @@
 #include <linux/skbuff.h>
 #include <linux/string.h>
 #include <linux/tcp.h>
+#include <linux/udp.h>
 #include <linux/unaligned.h>
 #include <net/gso.h>
 #include <net/page_pool/helpers.h>
@@ -1390,6 +1391,31 @@ static netdev_features_t pfe_eth_features_check(struct sk_buff *skb,
 						netdev_features_t features)
 {
 	(void)dev;
+
+	/*
+	 * The GEM TX checksum-offload engine wedges the EGPI egress path on
+	 * UDP datagrams: the first host-transmitted UDP frame that carries a
+	 * HIF_CTRL_TX_CHECKSUM request stalls the port, and no further frames
+	 * (of any protocol) leave that GEM until the PFE is unbound/rebound.
+	 * Confirmed on hardware 2026-12-03 with BOTH the stock vendor TMU
+	 * firmware and the open-source TMU replacement, and with TSO disabled,
+	 * so it is a GEM/EGPI checksum-engine limitation, not a TMU/firmware
+	 * issue. TCP checksum offload and TSO are unaffected (verified: TCP at
+	 * line rate, 12.7M frames, no stall; UDP stalls within a few hundred
+	 * frames at any rate; UDP with tx-checksum offload off flows fine).
+	 *
+	 * Withdraw the checksum-offload features for UDP skbs so the stack
+	 * computes the UDP checksum in software; ip_summed is then no longer
+	 * CHECKSUM_PARTIAL and pfe_eth_send_packet() leaves HIF_CTRL_TX_CHECKSUM
+	 * clear. A CHECKSUM_PARTIAL UDP frame is identified by
+	 * csum_offset == offsetof(struct udphdr, check) (6), vs 16 for TCP;
+	 * this needs no L3/L4 header walk and is correct for IPv4, IPv6 and
+	 * VLAN-tagged frames alike.
+	 */
+	if (skb->ip_summed == CHECKSUM_PARTIAL &&
+	    skb->csum_offset == offsetof(struct udphdr, check))
+		features &= ~NETIF_F_CSUM_MASK;
+
 	return vlan_features_check(skb, features);
 }
 
