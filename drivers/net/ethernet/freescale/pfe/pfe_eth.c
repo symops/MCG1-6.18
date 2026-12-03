@@ -480,8 +480,18 @@ static void __pfe_eth_update_txq_locked(struct pfe_eth_priv_s *priv,
 		}
 	}
 
-	if (priv->tx_irq_requested && !netif_xmit_stopped(txq))
-		__pfe_eth_set_tx_irq_locked(priv, false);
+	/*
+	 * Keep the TX-completion IRQ armed while any frame is still in flight,
+	 * not only while the queue is stopped. A unidirectional TX flow (e.g. a
+	 * one-way UDP stream) never fills the ring enough to stop the queue and
+	 * has no inbound traffic to drive NAPI, so otherwise the in-flight
+	 * descriptors are never reclaimed: the skbs stay allocated, the socket
+	 * send buffer fills and sendto() stalls (measured ~18 pps). NAPI
+	 * coalescing bounds the resulting IRQ rate, and bidirectional flows
+	 * (TCP) are unaffected since their inbound ACKs already take RX IRQs
+	 * that drive the same reclaim.
+	 */
+	__pfe_eth_set_tx_irq_locked(priv, hif_lib_tx_pending(&priv->client) > 0);
 }
 
 /*
@@ -1136,8 +1146,16 @@ static netdev_tx_t pfe_eth_send_frame(struct sk_buff *skb, struct net_device *de
 	 * Reclaim and unmask TX IRQ when ring space nears stop threshold OR
 	 * when BQL (netdev_sent_queue) stopped the xmit queue.
 	 */
+	/*
+	 * The third term arms the TX-completion IRQ for a one-way flow: such a
+	 * flow never nears the stop threshold, so this is where the IRQ first
+	 * gets armed (via __pfe_eth_update_txq_locked). Once armed the hint is
+	 * true and the test short-circuits, so there is no per-packet lock on
+	 * the hot path until the ring drains and the IRQ is released again.
+	 */
 	if (unlikely(hif_lib_tx_avail(&priv->client) < PFE_TX_STOP_THRES * 2 ||
-		     netif_xmit_stopped(netdev_get_tx_queue(dev, 0))))
+		     netif_xmit_stopped(netdev_get_tx_queue(dev, 0)) ||
+		     !READ_ONCE(priv->tx_irq_requested)))
 		pfe_eth_poll_tx(priv, PFE_ETH_TX_FREE_MAX,
 				PFE_TX_STOP_THRES, false, true);
 	return NETDEV_TX_OK;
