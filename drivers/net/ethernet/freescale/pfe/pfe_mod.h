@@ -97,14 +97,26 @@ struct pfe {
 
 	/*
 	 * CLASS PE DMEM address of the firmware's "phy_port[]" array
-	 * (Stage P8 fix, pfe_eth.c) -- unlike the fields above, this one
-	 * is load-bearing, not diagnostic: pfe_eth_open() writes each
-	 * GEM's MAC address and interface index into it every time an
-	 * interface comes up, confirmed on real hardware to be required
-	 * for the CLASS PE firmware to forward any received frame to the
-	 * host at all. Found the same way as pfe_ctrl's mailbox addresses
+	 * (Stage P8, pfe_eth.c): pfe_eth_open() writes each GEM's MAC
+	 * address and interface index into it every time an interface
+	 * comes up. Found the same way as pfe_ctrl's mailbox addresses
 	 * (Stage P6) -- looked up by symbol name in the firmware ELF while
 	 * it's still available, since pfe_firmware_init() releases it.
+	 *
+	 * Stage P8 originally concluded this write was REQUIRED for the
+	 * CLASS PE to forward any received frame to the host. That turned
+	 * out to be wrong: a hardware test (the skip_class_port debug
+	 * switch) showed host RX works at full throughput with the write
+	 * skipped, and the decoded firmware image reads phy_port[] in only
+	 * one place, copying a single byte into mtd.input.itf_index that is
+	 * consulted solely by the VLAN/PPPoE/route lookups -- never on the
+	 * deliver-to-host path. The commit that added this write ("Stage P8
+	 * RX fix") also set CLASS_TOE and the real MAC, and landed right
+	 * after the HIF/CLASS init-sequence and Rx-allocator fixes; one of
+	 * those actually made RX work and this write was miscredited. Keep
+	 * doing it (cheap, and genuinely used for multi-port forwarding /
+	 * VLAN / PPPoE routing), but do not treat it as required for basic
+	 * RX; a minimal replacement class image can omit it.
 	 */
 	unsigned long class_phy_port_dmem;
 
