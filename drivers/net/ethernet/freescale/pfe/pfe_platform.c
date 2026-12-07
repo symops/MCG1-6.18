@@ -315,9 +315,41 @@ static const struct of_device_id pfe_platform_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, pfe_platform_of_match);
 
+/*
+ * On an orderly reboot or halt -- and above all on kexec, where the next
+ * kernel is loaded straight into RAM with no bootloader reset in between --
+ * the PFE class/TMU PEs and the HIF keep DMAing into memory the outgoing
+ * kernel no longer owns, corrupting whatever has been loaded there. The
+ * .remove path tears the block down fully, but it runs only on unbind/rmmod,
+ * never on reboot. Give the platform device a .shutdown that just quiesces
+ * DMA: disable the three GPI blocks (EGPI1/EGPI2/HGPI) and the HIF RX/TX
+ * engines that pfe_hw_init() brought up, let any in-flight burst drain, then
+ * hold the PFE in AXI reset so it can no longer master the bus. Nothing is
+ * freed -- this mirrors the stop sequence in pfe_hif_exit() and the reset in
+ * pfe_platform_remove() without the teardown.
+ */
+static void pfe_platform_shutdown(struct platform_device *pdev)
+{
+	struct pfe *pfe = platform_get_drvdata(pdev);
+
+	if (!pfe)
+		return;
+
+	gpi_disable(EGPI1_BASE_ADDR);
+	gpi_disable(EGPI2_BASE_ADDR);
+	gpi_disable(HGPI_BASE_ADDR);
+	hif_rx_disable();
+	hif_tx_disable();
+	mdelay(2);
+	reset_control_assert(pfe->rst_axi);
+
+	dev_info(pfe->dev, "shutdown: PFE DMA stopped, AXI held in reset\n");
+}
+
 static struct platform_driver pfe_platform_driver = {
 	.probe = pfe_platform_probe,
 	.remove = pfe_platform_remove,
+	.shutdown = pfe_platform_shutdown,
 	.driver = {
 		.name = "fsl-ls1024a-pfe",
 		.of_match_table = pfe_platform_of_match,
