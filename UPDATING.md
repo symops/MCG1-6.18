@@ -36,10 +36,10 @@ version: it changes with `CONFIG_PREEMPT*`, `CONFIG_SMP` and `CONFIG_MODULE_UNLO
 up with `systemd-modules-load.service` failed and no `nfsd`, `ipv6`, USB storage, etc.:
 
 ```sh
-mv /lib/modules/6.18.59 /lib/modules/6.18.59.old
-mkdir /lib/modules/6.18.59
-tar -xJf modules.tar.xz -C /lib/modules      # the archive contains ./6.18.59/...
-depmod -a 6.18.59
+mv /lib/modules/6.18.67 /lib/modules/6.18.67.old
+mkdir /lib/modules/6.18.67
+tar -xJf modules.tar.xz -C /lib/modules      # the archive contains ./6.18.67/...
+depmod -a 6.18.67
 ```
 
 `xz` is not part of a minimal Debian rootfs; repack as `.tar.gz` on the build host if needed.
