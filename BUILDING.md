@@ -128,6 +128,18 @@ There are two distinct boot paths on this hardware:
 
 In both cases, `modules.tar.xz` goes onto the real rootfs itself (mount it, or boot into it, then `tar -C /lib/modules -xf modules.tar.xz`), not onto any of the raw partitions above.
 
-## 10. The SPI-NOR danger zone (barebox itself) is out of scope here
+## 10. The PFE network firmware is open and rebuildable from source
+
+The PFE packet engine -- the hardware datapath behind `eth0` -- runs three firmware images (CLASS, TMU and UTIL). This repo ships **open, clean-room** images (`firmware/ls1024a-pfe/{class,tmu,util}_ls1024a.elf`); the kernel embeds them at build time (step 4) via `CONFIG_EXTRA_FIRMWARE` in `ls1024a_defconfig` and loads them by default (`drivers/net/ethernet/freescale/pfe/pfe_firmware.h`). They are not derived from the proprietary vendor `*_c2000.elf` blobs, which remain in the tree only as an A/B reference and are no longer embedded or loaded.
+
+Unlike a prebuilt blob, these images are reproducible from source in this tree. The source and a self-verifying build live in `firmware/ls1024a-pfe/src/`:
+
+```sh
+make -C firmware/ls1024a-pfe/src
+```
+
+This needs only `python3` (standard library -- no cross toolchain, no vendor blob, no network) and runs fully offline. It assembles the three images and writes them into `firmware/ls1024a-pfe/`, failing if any result does not match the recorded md5 of the shipped image -- so a successful run is a byte-for-byte reproduction of exactly what the kernel embeds. See `firmware/ls1024a-pfe/src/README.md` for the layout: the hand-written assembly lives in the `*_ls1024a.py` builders, `esi_*.py` are the assembler/ELF toolchain, and the `*_ls1024a.s` files are a human-readable cross-check export, not build inputs.
+
+## 11. The SPI-NOR danger zone (barebox itself) is out of scope here
 
 Everything above targets the SATA disk -- the kernel, initrd, modules, and rootfs. Barebox itself, and its own environment, live on a **separate SPI-NOR flash chip**, not the SATA disk. This repo does include a real fix for that flash (a write-hang bug in the DesignWare SPI controller driver, `drivers/spi/spi-dw-core.c` -- see the RST doc's "SPI-NOR boot flash access from Linux" section), developed and confirmed working from *within* a booted Linux on this same board. This guide does not cover writing to that flash or to barebox itself: a mistake there risks the bootloader that makes any of the above recoverable in the first place, and should only be attempted with a hardware-programmer-based recovery plan already in place, independent of anything this kernel can do for you after the fact.
