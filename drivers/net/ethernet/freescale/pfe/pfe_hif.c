@@ -740,7 +740,7 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
  * hif_rx_refill_batch() before the poll returns.
  */
 static inline void hif_rx_drop_slot(struct pfe_hif *hif,
-					    struct pfe_rx_sw_desc *sw)
+				    struct pfe_rx_sw_desc *sw)
 {
 	if (sw->page) {
 		page_pool_put_full_page(hif->rx_pool, sw->page, true);
@@ -750,8 +750,8 @@ static inline void hif_rx_drop_slot(struct pfe_hif *hif,
 }
 
 static inline void hif_rx_drop_advance(struct pfe_hif *hif,
-											 struct pfe_rx_sw_desc *sw, u32 desc_p,
-											 u32 ring_mask)
+				       struct pfe_rx_sw_desc *sw, u32 desc_p,
+				       u32 ring_mask)
 {
 	hif_rx_drop_slot(hif, sw);
 	hif->Rxtoclean = (desc_p + 1) & ring_mask;
