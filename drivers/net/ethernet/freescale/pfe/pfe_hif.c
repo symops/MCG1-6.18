@@ -6,7 +6,8 @@
  * Implements:
  *  - Shared coherent TX/RX descriptor rings with power-of-two masking.
  *  - Zero-copy page_pool RX buffer allocation, cache invalidation via
- *    PP_FLAG_DMA_SYNC_DEV, and direct demux to GEM0.
+ *    PP_FLAG_DMA_SYNC_DEV, batched two-pass RX refill (one dma_wmb/wmb and
+ *    one BDP kick per batch of 16), and direct demux to GEM0.
  *  - Scatter-gather TX submission with 32-bit DMA address bounds validation
  *    and TX completion batching.
  *  - Centralized NAPI polling with on-demand TX interrupt unmasking and
@@ -36,6 +37,7 @@
 #define HIF_DMA_STOP_POLL_US		10
 #define HIF_DMA_STOP_TIMEOUT_US		10000
 #define HIF_RX_OOM_RETRY_MS		10
+#define HIF_RX_REFILL_BATCH		16
 
 static inline void pfe_hif_set_int_enable_locked(struct pfe_hif *hif, u32 mask)
 {
@@ -105,6 +107,110 @@ static void hif_rx_refill_one(struct pfe_hif *hif, struct hif_desc *desc,
 	dma_wmb();
 	WRITE_ONCE(desc->ctrl, BD_CTRL_PKT_INT_EN | BD_CTRL_LIFM |
 		   BD_CTRL_DIR | BD_CTRL_DESC_EN | BD_BUF_LEN(PFE_PKT_SIZE));
+}
+
+/*
+ * Refill the RX ring slots consumed since @start: up to @count consecutive
+ * positions from @start, the poll cursor snapshot taken when the batch began.
+ * Positions that already hold a page (refilled in place by the OOM recovery
+ * path in the poll loop) are skipped, so only consumed-and-not-yet-replaced
+ * slots get fresh page_pool fragments -- exactly the same buffer setup as
+ * hif_rx_refill_one(): first pass writes desc->data/status and the sw page
+ * state, then one dma_wmb(), then the second pass sets DESC_EN in reverse
+ * ring order so DMA sees a contiguous ready batch, then wmb() and a single
+ * hif_rx_dma_start() for the whole batch.
+ *
+ * The caller must only pass positions the poll loop has already advanced
+ * past (hif->Rxtoclean moves forward after every processed descriptor;
+ * sw->page is cleared as soon as ownership transfers to client->rx_pkt() or
+ * a dropped frame is recycled). Never use DESC_EN to decide what is free: HW
+ * already cleared it on received packets that are still waiting to be read.
+ *
+ * Slots whose page allocation fails stay empty and are picked up one-by-one
+ * by the poll loop's in-place refill on the next pass, which also drives the
+ * OOM backoff if the pool is still exhausted. Returns the number of fresh
+ * buffers added.
+ */
+static unsigned int hif_rx_refill_batch(struct pfe_hif *hif, unsigned int start,
+					 unsigned int count)
+{
+	unsigned int curs[HIF_RX_REFILL_BATCH];
+	unsigned int n = 0;
+	unsigned int i;
+
+	if (!count)
+		return 0;
+
+	/* One consume step per loop iteration keeps @count at or below
+	 * HIF_RX_REFILL_BATCH except for the final poll flush; clamp anyway
+	 * so the curs[] shadow array can never overflow. Skipped positions
+	 * are recovered by the next poll either way.
+	 */
+	if (unlikely(count > HIF_RX_REFILL_BATCH))
+		count = HIF_RX_REFILL_BATCH;
+
+	/* First pass: buffer setup for every consumed slot without a page. */
+	for (i = 0; i < count; i++) {
+		unsigned int cur = (start + i) & (hif->RxRingSize - 1);
+		struct hif_desc *desc = &hif->RxBase[cur];
+		struct pfe_rx_sw_desc *sw = &hif->rx_sw_desc[cur];
+		struct page *page;
+		unsigned int offset;
+		dma_addr_t dma;
+
+		if (sw->page)
+			continue;
+
+		page = page_pool_dev_alloc_frag(hif->rx_pool, &offset, PFE_BUF_SIZE);
+		if (unlikely(!page))
+			break;
+
+		dma = page_pool_get_dma_addr(page) + offset + PFE_PKT_HEADROOM;
+		if (unlikely(upper_32_bits(dma) ||
+			     upper_32_bits(dma + PFE_PKT_SIZE - 1))) {
+			dev_err_ratelimited(hif->dev,
+					    "RX page_pool DMA address %pad exceeds 32-bit HIF limit\n",
+					    &dma);
+			page_pool_put_full_page(hif->rx_pool, page, false);
+			break;
+		}
+
+		/* Clean CPU cache lines over the buffer, same reason as in
+		 * hif_rx_refill_one(): a recycled fragment may carry dirty lines
+		 * that would otherwise be evicted over incoming DMA data.
+		 */
+		dma_sync_single_for_device(hif->dev, dma,
+					   PFE_BUF_SIZE - PFE_PKT_HEADROOM,
+					   DMA_TO_DEVICE);
+
+		WRITE_ONCE(desc->data, lower_32_bits(dma));
+		WRITE_ONCE(desc->status, 0);
+		sw->page = page;
+		sw->page_offset = (u16)offset;
+		curs[n++] = cur;
+	}
+
+	if (!n)
+		return 0;
+
+	/* All descriptor data/status writes visible before ownership handoff. */
+	dma_wmb();
+
+	/* Second pass: hand descriptors to hardware in reverse order so DMA
+	 * does not stop early on a leading descriptor before trailing ones are ready.
+	 */
+	for (i = n; i-- > 0;) {
+		struct hif_desc *desc = &hif->RxBase[curs[i]];
+
+		WRITE_ONCE(desc->ctrl, BD_CTRL_PKT_INT_EN | BD_CTRL_LIFM |
+			   BD_CTRL_DIR | BD_CTRL_DESC_EN | BD_BUF_LEN(PFE_PKT_SIZE));
+	}
+
+	/* Descriptor ownership visible to MMIO before the BDP kick. */
+	wmb();
+	hif_rx_dma_start();
+
+	return n;
 }
 
 static int hif_rx_desc_init(struct pfe_hif *hif)
@@ -333,22 +439,6 @@ err_free_coherent:
 	hif->RxBase = NULL;
 	hif->TxBase = NULL;
 	return rc;
-}
-
-static void hif_exit_buffers(struct pfe_hif *hif)
-{
-	size_t total_size = (hif->RxRingSize + hif->TxRingSize) * sizeof(struct hif_desc);
-
-	hif_tx_desc_exit(hif);
-	hif_rx_desc_exit(hif);
-
-	if (hif->descr_baseaddr_v) {
-		dma_free_coherent(hif->dev, total_size,
-				  hif->descr_baseaddr_v, hif->descr_baseaddr_p);
-		hif->descr_baseaddr_v = NULL;
-		hif->RxBase = NULL;
-		hif->TxBase = NULL;
-	}
 }
 
 void pfe_hif_request_tx_irq(struct pfe_hif *hif, unsigned int client_id)
@@ -611,24 +701,29 @@ int __hif_xmit_pkt_sg(struct pfe_hif *hif, unsigned int client_id,
 	return 0;
 }
 
-static inline void hif_rx_drop_slot(struct pfe_hif *hif, struct hif_desc *desc,
-				   struct pfe_rx_sw_desc *sw)
+/*
+ * Recycle the buffer of a descriptor whose frame is being dropped. The slot
+ * itself is left empty (sw->page == NULL) and is refilled by
+ * hif_rx_refill_batch() at the end of the poll (or the next one, under memory
+ * pressure).
+ */
+static inline void hif_rx_drop_slot(struct pfe_hif *hif,
+				    struct pfe_rx_sw_desc *sw)
 {
-	if (sw->page)
+	if (sw->page) {
 		page_pool_put_full_page(hif->rx_pool, sw->page, true);
-	hif_rx_refill_one(hif, desc, sw);
+		sw->page = NULL;
+		sw->page_offset = 0;
+	}
 }
 
-static inline bool hif_rx_drop_advance(struct pfe_hif *hif, struct hif_desc *desc,
+static inline void hif_rx_drop_advance(struct pfe_hif *hif,
 				       struct pfe_rx_sw_desc *sw, u32 desc_p,
-				       u32 ring_mask, bool *refilled)
+				       u32 ring_mask, unsigned int *cleaned)
 {
-	hif_rx_drop_slot(hif, desc, sw);
-	if (unlikely(!sw->page))
-		return false;
-	*refilled = true;
+	hif_rx_drop_slot(hif, sw);
 	hif->Rxtoclean = (desc_p + 1) & ring_mask;
-	return true;
+	(*cleaned)++;
 }
 
 static void pfe_hif_rx_oom_work(struct work_struct *work)
@@ -658,15 +753,28 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 	u32 desc_p;
 	u32 ctrl;
 	unsigned int len;
+	unsigned int batch_start;
+	unsigned int cleaned = 0;
 	int work_done = 0;
-	bool refilled = false;
 
 	*rx_stall = false;
 
 	rcu_read_lock();
 	client = rcu_dereference(pfe->hif_client[PFE_CL_GEM0]);
 
+	/* Slot where the current refill batch began: every position in
+	 * [batch_start, hif->Rxtoclean) has been consumed by this poll.
+	 */
+	batch_start = hif->Rxtoclean;
+
 	while (work_done < budget) {
+		/* Batched refill: 16 slots per two-pass batch and one BDP kick. */
+		if (unlikely(cleaned >= HIF_RX_REFILL_BATCH)) {
+			hif_rx_refill_batch(hif, batch_start, cleaned);
+			batch_start = hif->Rxtoclean;
+			cleaned = 0;
+		}
+
 		desc_p = hif->Rxtoclean;
 		desc = hif->RxBase + desc_p;
 		sw = &hif->rx_sw_desc[desc_p];
@@ -677,7 +785,9 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 				*rx_stall = true;
 				break;
 			}
-			refilled = true;
+			/* Start DMA immediately for this single recovered slot. */
+			wmb();
+			hif_rx_dma_start();
 			hif->Rxtoclean = (desc_p + 1) & ring_mask;
 			continue;
 		}
@@ -694,22 +804,16 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 		if (unlikely(hif->rx_drop_multi_bd)) {
 			if (ctrl & BD_CTRL_LIFM)
 				hif->rx_drop_multi_bd = false;
-			if (unlikely(!hif_rx_drop_advance(hif, desc, sw, desc_p,
-							  ring_mask, &refilled))) {
-				*rx_stall = true;
-				break;
-			}
+			hif_rx_drop_advance(hif, sw, desc_p, ring_mask,
+					    &cleaned);
 			work_done++;
 			continue;
 		}
 
 		if (unlikely(!(ctrl & BD_CTRL_LIFM))) {
 			hif->rx_drop_multi_bd = true;
-			if (unlikely(!hif_rx_drop_advance(hif, desc, sw, desc_p,
-							  ring_mask, &refilled))) {
-				*rx_stall = true;
-				break;
-			}
+			hif_rx_drop_advance(hif, sw, desc_p, ring_mask,
+					    &cleaned);
 			work_done++;
 			continue;
 		}
@@ -717,11 +821,8 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 		len = BD_BUF_LEN(ctrl);
 		if (unlikely(len <= sizeof(struct hif_hdr) ||
 			     len > PFE_PKT_SIZE)) {
-			if (unlikely(!hif_rx_drop_advance(hif, desc, sw, desc_p,
-							  ring_mask, &refilled))) {
-				*rx_stall = true;
-				break;
-			}
+			hif_rx_drop_advance(hif, sw, desc_p, ring_mask,
+					    &cleaned);
 			work_done++;
 			continue;
 		}
@@ -737,16 +838,18 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 
 		rx_page = sw->page;
 		rx_offset = sw->page_offset;
+		/* Clear slot ownership before handing rx_page to client->rx_pkt(). */
+		sw->page = NULL;
+		sw->page_offset = 0;
+
 		buf_addr = page_address(rx_page) + rx_offset;
 		pkt_hdr = buf_addr + PFE_PKT_HEADROOM;
 
 		if (unlikely(pkt_hdr->client_id != PFE_CL_GEM0 ||
 			     !client || !client->rx_pkt)) {
-			if (unlikely(!hif_rx_drop_advance(hif, desc, sw, desc_p,
-							  ring_mask, &refilled))) {
-				*rx_stall = true;
-				break;
-			}
+			page_pool_put_full_page(hif->rx_pool, rx_page, true);
+			hif->Rxtoclean = (desc_p + 1) & ring_mask;
+			cleaned++;
 			work_done++;
 			continue;
 		}
@@ -754,12 +857,10 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 		/*
 		 * Ownership of rx_page transfers to client->rx_pkt (which
 		 * calls build_skb() + skb_mark_for_recycle() or returns it to
-		 * rx_pool on error). Refill this ring slot with a fresh page.
+		 * rx_pool on error). Refilling of this slot is deferred to
+		 * hif_rx_refill_batch() so one poll does one batched refill and
+		 * one BDP kick instead of a per-packet refill.
 		 */
-		hif_rx_refill_one(hif, desc, sw);
-		if (likely(sw->page))
-			refilled = true;
-
 		client->rx_pkt(client->priv, rx_page, rx_offset,
 			       len - sizeof(struct hif_hdr),
 			       PFE_PKT_HEADROOM + sizeof(struct hif_hdr),
@@ -767,19 +868,14 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 
 		work_done++;
 		hif->napi_counters[NAPI_PACKET_COUNT]++;
-		if (unlikely(!sw->page)) {
-			*rx_stall = true;
-			break;
-		}
 		hif->Rxtoclean = (desc_p + 1) & ring_mask;
+		cleaned++;
 	}
 	rcu_read_unlock();
 
-	/* Kick RX DMA once per NAPI batch after refilling ring descriptors. */
-	if (refilled) {
-		wmb();
-		hif_rx_dma_start();
-	}
+	/* Flush the remainder (< HIF_RX_REFILL_BATCH) before leaving poll. */
+	if (cleaned)
+		hif_rx_refill_batch(hif, batch_start, cleaned);
 
 	return work_done;
 }
