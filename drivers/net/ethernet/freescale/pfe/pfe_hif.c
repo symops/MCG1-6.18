@@ -46,22 +46,21 @@ static inline void pfe_hif_set_int_enable_locked(struct pfe_hif *hif, u32 mask)
 	writel(mask, HIF_INT_ENABLE);
 }
 
-static void hif_rx_refill_one(struct pfe_hif *hif, struct hif_desc *desc,
-			      struct pfe_rx_sw_desc *sw)
+/*
+ * Allocate a page_pool fragment, validate its 32-bit HIF DMA bounds, clean
+ * dirty CPU cache lines over the buffer, and populate desc->data/status and
+ * sw->page/page_offset without touching desc->ctrl.
+ */
+static int hif_rx_setup_desc(struct pfe_hif *hif, struct hif_desc *desc,
+			     struct pfe_rx_sw_desc *sw)
 {
 	struct page *page;
 	unsigned int offset;
 	dma_addr_t dma;
 
 	page = page_pool_dev_alloc_frag(hif->rx_pool, &offset, PFE_BUF_SIZE);
-	if (unlikely(!page)) {
-		sw->page = NULL;
-		sw->page_offset = 0;
-		WRITE_ONCE(desc->data, 0);
-		dma_wmb();
-		WRITE_ONCE(desc->ctrl, 0);
-		return;
-	}
+	if (unlikely(!page))
+		return -ENOMEM;
 
 	/* The HIF writes the frame at the descriptor address. Offset the DMA
 	 * address by PFE_PKT_HEADROOM so the 6-byte hif_hdr lands exactly at
@@ -75,12 +74,7 @@ static void hif_rx_refill_one(struct pfe_hif *hif, struct hif_desc *desc,
 				    "RX page_pool DMA address %pad exceeds 32-bit HIF limit\n",
 				    &dma);
 		page_pool_put_full_page(hif->rx_pool, page, false);
-		sw->page = NULL;
-		sw->page_offset = 0;
-		WRITE_ONCE(desc->data, 0);
-		dma_wmb();
-		WRITE_ONCE(desc->ctrl, 0);
-		return;
+		return -ENOMEM;
 	}
 
 	/*
@@ -100,9 +94,25 @@ static void hif_rx_refill_one(struct pfe_hif *hif, struct hif_desc *desc,
 				   DMA_TO_DEVICE);
 
 	sw->page = page;
-	sw->page_offset = offset;
+	sw->page_offset = (u16)offset;
 	WRITE_ONCE(desc->data, lower_32_bits(dma));
 	WRITE_ONCE(desc->status, 0);
+
+	return 0;
+}
+
+static void hif_rx_refill_one(struct pfe_hif *hif, struct hif_desc *desc,
+			      struct pfe_rx_sw_desc *sw)
+{
+	if (unlikely(hif_rx_setup_desc(hif, desc, sw))) {
+		sw->page = NULL;
+		sw->page_offset = 0;
+		WRITE_ONCE(desc->data, 0);
+		dma_wmb();
+		WRITE_ONCE(desc->ctrl, 0);
+		return;
+	}
+
 	/* Ensure data/status writes are visible to HIF DMA before setting DESC_EN. */
 	dma_wmb();
 	WRITE_ONCE(desc->ctrl, BD_CTRL_PKT_INT_EN | BD_CTRL_LIFM |
@@ -113,23 +123,21 @@ static void hif_rx_refill_one(struct pfe_hif *hif, struct hif_desc *desc,
  * Refill the RX ring slots in [@start, @start + @count) that do not hold a
  * buffer yet. @start is the poll cursor snapshot taken when the batch began
  * and @count its distance to the current hif->Rxtoclean, so the range only
- * covers slots the poll loop has already consumed. Slots refilled in place by
- * the poll loop (sw->page set) are skipped. DESC_EN must never be used to
- * decide what is free: hardware has already cleared it on received packets
- * that are still waiting to be read.
+ * covers slots the poll loop has already consumed or skipped during OOM
+ * recovery. DESC_EN must never be used to decide what is free: hardware has
+ * already cleared it on received packets that are still waiting to be read.
  *
- * The buffer setup is the one of hif_rx_refill_one(): the first pass writes
- * desc->data/status and the sw page state, then one dma_wmb(), then the
- * second pass sets DESC_EN with the head of the batch written last, then
- * wmb() and a single hif_rx_dma_start() for the whole batch.
+ * The first pass sets up desc->data/status and sw state via
+ * hif_rx_setup_desc(), then one dma_wmb() orders those writes before the
+ * second pass sets DESC_EN on each descriptor, followed by wmb() and a
+ * single hif_rx_dma_start() for the whole batch.
  *
  * If the page pool runs dry, the first slot that could not be armed is
  * reported in @hole. The caller must then move hif->Rxtoclean back onto it:
  * the HIF DMA engine stops at the first descriptor without DESC_EN and only
  * goes on once that descriptor is armed, so an un-armed descriptor left
  * behind the cursor would stall RX for good. With the cursor on it, the next
- * poll recovers it through the in-place refill and the OOM backoff, exactly
- * like the per-packet refill did.
+ * poll collects and refills the un-armed slots in batches within budget.
  *
  * Returns 0, or -ENOMEM with the first slot that could not be armed stored
  * in @hole.
@@ -146,60 +154,24 @@ static int hif_rx_refill_batch(struct pfe_hif *hif, unsigned int start,
 	if (!count)
 		return 0;
 
-	/* The poll loop flushes every HIF_RX_REFILL_BATCH consumed slots, so
-	 * count never exceeds the shadow array. Clamp anyway; a clamped tail is
-	 * reported like an allocation failure, so that the cursor is moved
-	 * back onto it.
-	 */
-	if (unlikely(count > HIF_RX_REFILL_BATCH)) {
+	if (WARN_ON_ONCE(count > HIF_RX_REFILL_BATCH))
 		count = HIF_RX_REFILL_BATCH;
-		hole_pos = (start + count) & (hif->RxRingSize - 1);
-		hole_found = true;
-	}
 
 	/* First pass: buffer setup for every consumed slot without a page. */
 	for (i = 0; i < count; i++) {
 		unsigned int cur = (start + i) & (hif->RxRingSize - 1);
 		struct hif_desc *desc = &hif->RxBase[cur];
 		struct pfe_rx_sw_desc *sw = &hif->rx_sw_desc[cur];
-		struct page *page;
-		unsigned int offset;
-		dma_addr_t dma;
 
 		if (sw->page)
 			continue;
 
-		page = page_pool_dev_alloc_frag(hif->rx_pool, &offset, PFE_BUF_SIZE);
-		if (unlikely(!page)) {
+		if (unlikely(hif_rx_setup_desc(hif, desc, sw))) {
 			hole_pos = cur;
 			hole_found = true;
 			break;
 		}
 
-		dma = page_pool_get_dma_addr(page) + offset + PFE_PKT_HEADROOM;
-		if (unlikely(upper_32_bits(dma) ||
-			     upper_32_bits(dma + PFE_PKT_SIZE - 1))) {
-			dev_err_ratelimited(hif->dev,
-					    "RX page_pool DMA address %pad exceeds 32-bit HIF limit\n",
-					    &dma);
-			page_pool_put_full_page(hif->rx_pool, page, false);
-			hole_pos = cur;
-			hole_found = true;
-			break;
-		}
-
-		/* Clean CPU cache lines over the buffer, same reason as in
-		 * hif_rx_refill_one(): a recycled fragment may carry dirty lines
-		 * that would otherwise be evicted over incoming DMA data.
-		 */
-		dma_sync_single_for_device(hif->dev, dma,
-					   PFE_BUF_SIZE - PFE_PKT_HEADROOM,
-					   DMA_TO_DEVICE);
-
-		WRITE_ONCE(desc->data, lower_32_bits(dma));
-		WRITE_ONCE(desc->status, 0);
-		sw->page = page;
-		sw->page_offset = (u16)offset;
 		curs[n++] = cur;
 	}
 
@@ -210,11 +182,8 @@ static int hif_rx_refill_batch(struct pfe_hif *hif, unsigned int start,
 	/* All descriptor data/status writes visible before ownership handoff. */
 	dma_wmb();
 
-	/* Second pass: hand the descriptors to hardware, the head of the batch
-	 * last, so the DMA engine never sees it enabled while trailing
-	 * descriptors are still being written.
-	 */
-	for (i = n; i-- > 0;) {
+	/* Second pass: hand the descriptors to hardware. */
+	for (i = 0; i < n; i++) {
 		struct hif_desc *desc = &hif->RxBase[curs[i]];
 
 		WRITE_ONCE(desc->ctrl, BD_CTRL_PKT_INT_EN | BD_CTRL_LIFM |
@@ -825,17 +794,8 @@ static int pfe_hif_rx_process(struct pfe_hif *hif, int budget, bool *rx_stall)
 		sw = &hif->rx_sw_desc[desc_p];
 
 		if (unlikely(!sw->page)) {
-			hif_rx_refill_one(hif, desc, sw);
-			if (!sw->page) {
-				*rx_stall = true;
-				break;
-			}
-			/* hif_rx_refill_one() armed this slot on its own: order the
-			 * ctrl write before the DMA strobe.
-			 */
-			wmb();
-			hif_rx_dma_start();
 			hif->Rxtoclean = (desc_p + 1) & ring_mask;
+			work_done++;
 			continue;
 		}
 
